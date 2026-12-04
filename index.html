@@ -927,6 +927,9 @@ const DEFAULT_CONFIG_VALUES = {
      em app_config, pelo mesmo motivo de pedidos_retirada: não depende de coluna nova na
      tabela pedidos. */
   pedidos_data_venda: {},
+  /* Valor da Venda por pedido (R$) — mapa {id: número} em app_config, mesmo padrão da Data da
+     Venda (não depende de coluna nova na tabela pedidos). Abastece os gráficos do Perfilar em R$. */
+  pedidos_valor_venda: {},
   /* Item: data real de conclusão de cada etapa (perfilar/pintura/colagem), guardada por
      pedido — {id: {perfilar:"aaaa-mm-dd", pintura:"...", colagem:"..."}}. É o que permite o
      velocímetro e o gráfico de Acompanhamento da Produção usarem a data em que o trabalho foi
@@ -1689,6 +1692,11 @@ function sleep(ms){ return new Promise(function(resolve){ setTimeout(resolve, ms
    (PROG) quando a Data da Venda está vazia. Guardada à parte (não é coluna da tabela pedidos,
    ver pedidos_data_venda em app_config), pelo mesmo motivo de pedidoEhRetirada(). ---- */
 function dataVendaDoPedido(p){ return (p && STATE.pedidosDataVenda[p.id]) || ""; }
+/* Valor da Venda (R$) do pedido — null quando não foi preenchido. */
+function valorVendaDoPedido(p){
+  const v = p && STATE.pedidosValorVenda ? STATE.pedidosValorVenda[p.id] : undefined;
+  return (v===undefined || v===null || v==="" || isNaN(Number(v))) ? null : Number(v);
+}
 function dataBaseLeadTime(p){ return dataVendaDoPedido(p) || (p ? (p.dataProg||"") : ""); }
 /* ---- Data real de conclusão de etapa (perfilar/pintura/colagem) ----
    Gravada no momento em que a etapa é marcada como concluída (ver registrarDataConclusaoEtapa,
@@ -2153,6 +2161,8 @@ const STATE = {
   pedidosOpImpressaIds:[],
   /* Item: {id: "aaaa-mm-dd"} — data da venda por pedido, usada como base do Lead Time. */
   pedidosDataVenda:{},
+  /* {id: número} — valor da venda (R$) por pedido. */
+  pedidosValorVenda:{},
   /* Item: {id: {perfilar:"aaaa-mm-dd", pintura:"...", colagem:"..."}} — datas reais de
      conclusão de cada etapa, ver dataConclusaoEtapa()/registrarDataConclusaoEtapa(). */
   pedidosDatasConclusao:{},
@@ -2296,6 +2306,8 @@ async function loadAllData(){
   const [fatoresConsumoCola, pedidosColaCfg] = await Promise.all([configGet("fatores_consumo_cola"), configGet("pedidos_cola")]);
   STATE.fatoresConsumoCola = (fatoresConsumoCola && typeof fatoresConsumoCola==="object") ? fatoresConsumoCola : {};
   STATE.pedidosCola = (pedidosColaCfg && typeof pedidosColaCfg==="object") ? pedidosColaCfg : {};
+  const pedidosValorVenda = await configGet("pedidos_valor_venda");
+  STATE.pedidosValorVenda = (pedidosValorVenda && typeof pedidosValorVenda==="object") ? pedidosValorVenda : {};
   const [materiaisInativos, pendenciasEntrega, motivosFaltaMaterial, pessoasErroEntrega, materiaisInativosInfo, materiaisOcultos] = await Promise.all([
     configGet("materiais_inativos"), configGet("pendencias_entrega"), configGet("motivos_falta_material"), configGet("pessoas_erro_entrega"),
     configGet("materiais_inativos_info"), configGet("materiais_ocultos"),
@@ -4970,6 +4982,7 @@ async function deletePedido(id){
   await adjustStock(old, null);
   if(STATE.pedidosRetiradaIds.indexOf(id)!==-1) await syncRetiradaAposSalvar(id, false);
   if(STATE.pedidosDataVenda[id]) await syncDataVendaAposSalvar(id, "");
+  if(STATE.pedidosValorVenda && (id in STATE.pedidosValorVenda)) await syncValorVendaAposSalvar(id, "");
   if(STATE.pedidosDatasConclusao[id]){
     const atualStore = (await configGet("pedidos_datas_conclusao")) || {};
     if(atualStore[id]){
@@ -5457,6 +5470,9 @@ function openPedidoModal(mode, id){
           '<div><label class="field-label">Equipamento (Cor Inf.)</label><select class="field-select" id="f-equipamentoInfId" name="equipamentoInf"><option value="">— nenhum (mesma máquina/sem 2ª máquina) —</option>'+
             STATE.equipamentos.map(e=>'<option value="'+e.id+'" '+(equipamentoInfAtual===e.id?"selected":"")+'>'+escapeHtml(e.nome)+'</option>').join("")+
             '</select><div style="margin-top:6px;font-size:10.5px;color:'+COLORS.textMuted+';line-height:1.4">Só preencha se a Cor Inf. for perfilada em outra máquina. Aí aparecem dois cronômetros na Prog. Perfiladeira.</div></div>'+
+          '<div><label class="field-label">Valor da Venda (R$)</label>'+
+            '<input class="field-input" type="number" step="0.01" min="0" name="valorVenda" placeholder="0,00" value="'+(valorVendaDoPedido(p)!==null?valorVendaDoPedido(p):"")+'"/>'+
+            '<div style="margin-top:6px;font-size:10.5px;color:'+COLORS.textMuted+';line-height:1.4">Valor total do pedido. Abastece os gráficos do Perfilar em R$ (Acompanhamento da Produção).</div></div>'+
 
           '<div style="grid-column:1/-1;border-top:1px solid var(--steel-border);padding-top:14px">'+
             '<label class="field-label">Fluxo de Produção — etapas adicionais após Perfilar</label>'+
@@ -5501,6 +5517,8 @@ async function submitPedidoForm(event, mode, id){
   if(!(data.tipo||"").trim()){ showToast("error","Selecione o Tipo do pedido."); return false; }
   const retiradaMarcada = !!(event.target.elements["retirada"] && event.target.elements["retirada"].checked);
   const dataVendaValor = (data.dataVenda||"").trim();
+  const valorVendaTxt = String(data.valorVenda==null?"":data.valorVenda).trim().replace(",",".");
+  if(valorVendaTxt!=="" && (isNaN(Number(valorVendaTxt)) || Number(valorVendaTxt)<0)){ showToast("error","Valor da Venda inválido."); return false; }
   const equipamentoInfValor = (data.equipamentoInf||"").trim();
   const observacoesValor = (data.observacoes||"").trim();
   const regionalValor = (data.regional||"").trim();
@@ -5519,7 +5537,7 @@ async function submitPedidoForm(event, mode, id){
      consumo é baixado do estoque real duas vezes, mesmo aparecendo só um lançamento. */
   const submitBtn = event.target.querySelector('button[type="submit"]');
   if(submitBtn) submitBtn.disabled = true;
-  const extras = {retirada:retiradaMarcada, dataVenda:dataVendaValor, equipamentoInf:equipamentoInfValor,
+  const extras = {retirada:retiradaMarcada, dataVenda:dataVendaValor, valorVenda:valorVendaTxt, equipamentoInf:equipamentoInfValor,
     observacoes:observacoesValor, regional:regionalValor, conclusao:valoresConclusao};
   const salvo = mode==="edit"
     ? await salvarEdicaoPedidoCompleta(id, data, extras)
@@ -5539,6 +5557,7 @@ async function salvarPedidoComExtras(id, data, extras){
   if(salvo && salvo.id){
     await syncRetiradaAposSalvar(salvo.id, !!extras.retirada);
     await syncDataVendaAposSalvar(salvo.id, extras.dataVenda||"");
+    if("valorVenda" in extras) await syncValorVendaAposSalvar(salvo.id, extras.valorVenda);
     await syncEquipamentoInfAposSalvar(salvo.id, extras.equipamentoInf||"");
     await syncObservacaoAposSalvar(salvo.id, extras.observacoes||"");
     await syncRegionalAposSalvar(salvo.id, extras.regional||"");
@@ -5567,6 +5586,17 @@ async function syncDataVendaAposSalvar(id, novaData){
   if(novaData) novoStore[id] = novaData; else delete novoStore[id];
   const ok = await configSet("pedidos_data_venda", novoStore);
   if(ok) STATE.pedidosDataVenda = novoStore;
+}
+/* Valor da Venda também mora em app_config ({id: número}). "" apaga. Só grava se mudou. */
+async function syncValorVendaAposSalvar(id, novoTxt){
+  const novo = (novoTxt===undefined || novoTxt===null || String(novoTxt).trim()==="") ? null : Math.round(Number(novoTxt)*100)/100;
+  const atual = valorVendaDoPedido({id:id});
+  if(atual===novo) return;
+  const atualStore = (await configGet("pedidos_valor_venda")) || {};
+  const novoStore = Object.assign({}, atualStore);
+  if(novo!==null && !isNaN(novo)) novoStore[id] = novo; else delete novoStore[id];
+  const ok = await configSet("pedidos_valor_venda", novoStore);
+  if(ok) STATE.pedidosValorVenda = novoStore;
 }
 /* Máquina da Cor Inf. também mora em app_config, pelo mesmo motivo. */
 async function syncEquipamentoInfAposSalvar(id, novoValor){
@@ -5665,6 +5695,7 @@ const PEDIDO_COLUMNS = [
   {key:"colaPrevista", label:"Fator de cola (m)"}, {key:"colaKg", label:"Cola usada (kg)"},
   {key:"cidade", label:"Cidade"},
   {key:"regional", label:"Regional"},
+  {key:"valorVenda", label:"Valor Venda"},
   {key:"motorista", label:"Motorista"}, {key:"leadTime", label:"Lead Time"},
 ];
 /* Colunas exclusivas das telas de programação (não aparecem na tela/PDF/classificação de
@@ -5683,6 +5714,7 @@ const PEDIDO_SORT_ACCESSORS = {
   metragem: p=>Number(p.metragem||0),
   cidade: p=>{ const c=STATE.cidades.find(x=>x.id===p.cidadeId); return c?c.nome.toLowerCase():""; },
   regional: p=>regionalDoPedido(p).toLowerCase(),
+  valorVenda: p=>{ const v=valorVendaDoPedido(p); return v===null ? -1 : v; },
   motorista: p=>{ const m=STATE.motoristas.find(x=>x.id===p.motoristaId); return m?m.nome.toLowerCase():""; },
   leadTime: p=>{ const d=leadTimeDias(p); return d===null ? -1 : d; },
 };
@@ -5747,6 +5779,10 @@ function pedidoCellHtml(key, p, opts){
     case "eps": { const m=STATE.materiais.find(x=>x.id===p.epsId); return '<td>'+(m?escapeHtml(m.nome):'<span style="color:'+COLORS.textMuted+'">—</span>')+'</td>'; }
     case "metragem": return '<td style="font-family:\'IBM Plex Mono\',monospace">'+fmtNum(p.metragem)+' m</td>';
     case "cidade": { const c=STATE.cidades.find(x=>x.id===p.cidadeId); return '<td>'+(c?escapeHtml(c.nome):"—")+'</td>'; }
+    case "valorVenda": {
+      const vv = valorVendaDoPedido(p);
+      return '<td style="font-family:\'IBM Plex Mono\',monospace;white-space:nowrap">'+(vv===null ? '<span style="color:'+COLORS.textMuted+'">—</span>' : fmtBRL(vv))+'</td>';
+    }
     case "regional": {
       const r = regionalDoPedido(p);
       if(!r) return '<td><span style="color:'+COLORS.textMuted+'">—</span></td>';
@@ -6758,6 +6794,7 @@ function colValorTexto(key, p){
     case "metragem": v = fmtNum(p.metragem)+" m"; break;
     case "cidade": { const c = STATE.cidades.find(function(x){ return x.id===p.cidadeId; }); v = c ? c.nome : ""; break; }
     case "regional": v = regionalDoPedido(p); break;
+    case "valorVenda": { const vv = valorVendaDoPedido(p); v = vv===null ? "" : fmtBRL(vv); break; }
     case "motorista": { const m = STATE.motoristas.find(function(x){ return x.id===p.motoristaId; }); v = m ? m.nome : ""; break; }
     case "leadTime": { const d = leadTimeDias(p); v = d===null ? "" : leadTimeLabel(d); break; }
   }
@@ -6767,6 +6804,7 @@ function colValorTexto(key, p){
 function colValorOrdem(key, p){
   if(key==="dataProg") return p.dataProg || "";
   if(key==="metragem") return Number(p.metragem||0);
+  if(key==="valorVenda"){ const vv = valorVendaDoPedido(p); return vv===null ? -1 : vv; }
   if(key==="colaKg"){ const kg = colaKgDoPedido(p); return kg===null ? -1 : kg; }
   if(key==="colaPrevista") return colaPrevistaDoPedido(p).valor;
   if(key==="leadTime"){ const d = leadTimeDias(p); return d===null ? -1 : d; }
@@ -9349,8 +9387,8 @@ function monthlyMovementForMaterial(materialId, year){
   return {rows, estoqueInicialAno, totalCompras, totalProducao, estoqueFinalAno:saldo, valorUnitario: mat? Number(mat.valorUnitario||0):0, unidade: mat?mat.unidade:"m"};
 }
 function monthlyMovementAggregate(materiaisList, year){
-  const rows = new Array(12).fill(null).map((_,i)=>({mes:i, inicial:0, compras:0, producao:0, final:0, valor:0}));
-  let estoqueInicialAno=0, totalCompras=0, totalProducao=0, estoqueFinalAno=0, valorFinalTotal=0;
+  const rows = new Array(12).fill(null).map((_,i)=>({mes:i, inicial:0, compras:0, producao:0, final:0, valor:0, valorInicial:0}));
+  let estoqueInicialAno=0, totalCompras=0, totalProducao=0, estoqueFinalAno=0, valorFinalTotal=0, valorInicialAno=0;
   materiaisList.forEach(m=>{
     const r = monthlyMovementForMaterial(m.id, year);
     estoqueInicialAno += r.estoqueInicialAno;
@@ -9358,16 +9396,18 @@ function monthlyMovementAggregate(materiaisList, year){
     totalProducao += r.totalProducao;
     estoqueFinalAno += r.estoqueFinalAno;
     valorFinalTotal += r.estoqueFinalAno*r.valorUnitario;
+    valorInicialAno += r.estoqueInicialAno*r.valorUnitario;
     r.rows.forEach((row,i)=>{
       rows[i].inicial += row.inicial;
       rows[i].compras += row.compras;
       rows[i].producao += row.producao;
       rows[i].final += row.final;
       rows[i].valor += row.final*r.valorUnitario;
+      rows[i].valorInicial += row.inicial*r.valorUnitario;
     });
   });
   const unidade = materiaisList.length ? materiaisList[0].unidade : "m";
-  return {rows, estoqueInicialAno, totalCompras, totalProducao, estoqueFinalAno, valorFinalTotal, unidade};
+  return {rows, estoqueInicialAno, totalCompras, totalProducao, estoqueFinalAno, valorFinalTotal, valorInicialAno, unidade};
 }
 function monthlyMovementTotal(year){ return monthlyMovementAggregate(STATE.materiais.filter(m=>m.unidade==="m"), year); }
 function monthlyMovementByTipo(tipo, year){ return monthlyMovementAggregate(STATE.materiais.filter(m=>m.tipo===tipo), year); }
@@ -9381,9 +9421,10 @@ function movimentacaoDados(){
     const mat = STATE.materiais.find(m=>m.id===f.materialId);
     const r = monthlyMovementForMaterial(f.materialId, f.ano);
     data = {
-      rows: r.rows.map(row=>({...row, valor: row.final*r.valorUnitario})),
+      rows: r.rows.map(row=>({...row, valor: row.final*r.valorUnitario, valorInicial: row.inicial*r.valorUnitario})),
       estoqueInicialAno:r.estoqueInicialAno, totalCompras:r.totalCompras, totalProducao:r.totalProducao,
-      estoqueFinalAno:r.estoqueFinalAno, valorFinalTotal:r.estoqueFinalAno*r.valorUnitario, unidade:r.unidade,
+      estoqueFinalAno:r.estoqueFinalAno, valorFinalTotal:r.estoqueFinalAno*r.valorUnitario,
+      valorInicialAno:r.estoqueInicialAno*r.valorUnitario, unidade:r.unidade,
     };
     escopo = mat ? (mat.nome+" ("+mat.tipo+")") : "Material";
   } else if(f.tipo){
@@ -9399,28 +9440,40 @@ function movimentacaoLinhasExport(){
   const d = movimentacaoDados();
   const linhas = MESES.map(function(nome,i){
     const row = d.data.rows[i];
-    return [nome, row.inicial, row.compras, row.producao, row.final, row.valor];
+    return [nome, row.inicial, row.compras, row.producao, row.final, row.valor, row.final-row.inicial, row.valor-row.valorInicial];
   });
-  linhas.push(["Total do Ano", d.data.estoqueInicialAno, d.data.totalCompras, d.data.totalProducao, d.data.estoqueFinalAno, d.data.valorFinalTotal]);
+  linhas.push(["Total do Ano", d.data.estoqueInicialAno, d.data.totalCompras, d.data.totalProducao, d.data.estoqueFinalAno, d.data.valorFinalTotal,
+    d.data.estoqueFinalAno-d.data.estoqueInicialAno, d.data.valorFinalTotal-d.data.valorInicialAno]);
   return {linhas:linhas, escopo:d.escopo, ano:d.ano, unidade:d.data.unidade};
 }
 function exportarMovimentacaoExcel(){
   const d = movimentacaoLinhasExport();
-  const head = ["Mês","Estoque Inicial","+ Compras","− Produção","= Estoque Final","Valor (R$)","Unidade","Escopo","Ano"];
+  const head = ["Mês","Estoque Inicial","+ Compras","− Produção","= Estoque Final","Valor (R$)","Variação (Final − Inicial)","Variação (R$)","Unidade","Escopo","Ano"];
   const body = d.linhas.map(function(r){
-    return [r[0], csvNum(r[1]), csvNum(r[2]), csvNum(r[3]), csvNum(r[4]), csvNum(r[5]), d.unidade, d.escopo, d.ano];
+    return [r[0], csvNum(r[1]), csvNum(r[2]), csvNum(r[3]), csvNum(r[4]), csvNum(r[5]), csvNum(r[6]), csvNum(r[7]), d.unidade, d.escopo, d.ano];
   });
   baixarCsv("movimentacao-estoque-"+d.ano+"-"+todayStr()+".csv", head, body);
 }
 function exportarMovimentacaoPdf(){
   const d = movimentacaoLinhasExport();
-  const head = ["Mês","Estoque Inicial","+ Compras","− Produção","= Estoque Final","Valor (R$)"];
+  const head = ["Mês","Estoque Inicial","+ Compras","− Produção","= Estoque Final","Valor (R$)","Variação (Final − Ini.)"];
   const body = d.linhas.map(function(r){
-    return [r[0], fmtNum(r[1])+" "+d.unidade, "+"+fmtNum(r[2]), "−"+fmtNum(r[3]), fmtNum(r[4])+" "+d.unidade, fmtBRL(r[5])];
+    return [r[0], fmtNum(r[1])+" "+d.unidade, "+"+fmtNum(r[2]), "−"+fmtNum(r[3]), fmtNum(r[4])+" "+d.unidade, fmtBRL(r[5]),
+      movVariacaoTxt(r[6])+" "+d.unidade+" · "+fmtBRL(r[7])];
   });
   gerarPdfTabela("Movimentação de Estoque",
     "Gerado em "+fmtDateBR(todayStr())+" · Ano "+d.ano+" · "+d.escopo,
-    head, body, "portrait");
+    head, body, "landscape");
+}
+/* Variação do mês = estoque final do mês − estoque inicial (saldo final do mês anterior).
+   Positiva (verde) = o estoque aumentou no mês; negativa (vermelho) = diminuiu. */
+function movVariacaoTxt(v){ const r = Math.round(Number(v||0)*100)/100; return (r>0?"+":"")+fmtNum(r); }
+function movVariacaoCelHtml(qtd, valor, unidade){
+  const r = Math.round(Number(qtd||0)*100)/100;
+  const c = r>0 ? COLORS.green : (r<0 ? COLORS.red : COLORS.textMuted);
+  const tip = r>0 ? "Estoque aumentou no mês" : (r<0 ? "Estoque diminuiu no mês" : "Sem variação");
+  return '<td style="font-family:\'IBM Plex Mono\',monospace;white-space:nowrap;color:'+c+'" title="'+tip+'">'+movVariacaoTxt(qtd)+' '+unidade+
+    '<div style="font-size:11px;opacity:.85">'+fmtBRL(valor)+'</div></td>';
 }
 function renderMovimentacaoScreen(){
   const f = STATE.movFiltro;
@@ -9436,14 +9489,16 @@ function renderMovimentacaoScreen(){
       '<td style="font-family:\'IBM Plex Mono\',monospace;color:'+COLORS.green+'">+'+fmtNum(row.compras)+'</td>'+
       '<td style="font-family:\'IBM Plex Mono\',monospace;color:'+COLORS.red+'">−'+fmtNum(row.producao)+'</td>'+
       '<td style="font-family:\'IBM Plex Mono\',monospace;font-weight:700">'+fmtNum(row.final)+' '+data.unidade+'</td>'+
-      '<td style="font-family:\'IBM Plex Mono\',monospace">'+fmtBRL(row.valor)+'</td></tr>';
+      '<td style="font-family:\'IBM Plex Mono\',monospace">'+fmtBRL(row.valor)+'</td>'+
+      movVariacaoCelHtml(row.final-row.inicial, row.valor-row.valorInicial, data.unidade)+'</tr>';
   }).join("")+
   '<tr style="background:var(--panel-alt);font-weight:700"><td>Total do Ano</td>'+
     '<td style="font-family:\'IBM Plex Mono\',monospace">'+fmtNum(data.estoqueInicialAno)+' '+data.unidade+'</td>'+
     '<td style="font-family:\'IBM Plex Mono\',monospace;color:'+COLORS.green+'">+'+fmtNum(data.totalCompras)+'</td>'+
     '<td style="font-family:\'IBM Plex Mono\',monospace;color:'+COLORS.red+'">−'+fmtNum(data.totalProducao)+'</td>'+
     '<td style="font-family:\'IBM Plex Mono\',monospace">'+fmtNum(data.estoqueFinalAno)+' '+data.unidade+'</td>'+
-    '<td style="font-family:\'IBM Plex Mono\',monospace">'+fmtBRL(data.valorFinalTotal)+'</td></tr>';
+    '<td style="font-family:\'IBM Plex Mono\',monospace">'+fmtBRL(data.valorFinalTotal)+'</td>'+
+    movVariacaoCelHtml(data.estoqueFinalAno-data.estoqueInicialAno, data.valorFinalTotal-data.valorInicialAno, data.unidade)+'</tr>';
 
   document.getElementById("content").innerHTML =
     screenHeaderHtml("trendingUp","Movimentação de Estoque","Estoque inicial + compras − produção = estoque final, mês a mês", exportBotoesHtml("exportarMovimentacao"), true)+
@@ -9464,9 +9519,9 @@ function renderMovimentacaoScreen(){
       '<div style="width:120px"><label class="field-label">Ano</label><select class="field-select" onchange="updateMovFiltro(\'ano\', this.value)">'+
         anos.map(y=>'<option value="'+y+'" '+(f.ano===y?"selected":"")+'>'+y+'</option>').join("")+
         '</select></div>'+
-      '<div style="font-size:12px;color:'+COLORS.textMuted+'">O estoque inicial do ano é calculado a partir do estoque atual, descontando as compras e produções já registradas no ano selecionado. "+ Compras" também inclui transferências recebidas; "− Produção" também inclui baixas por perda e transferências enviadas. Se "Material" estiver definido, ele tem prioridade sobre "Tipo".</div>'+
+      '<div style="font-size:12px;color:'+COLORS.textMuted+'">O estoque inicial do ano é calculado a partir do estoque atual, descontando as compras e produções já registradas no ano selecionado. "+ Compras" também inclui transferências recebidas; "− Produção" também inclui baixas por perda e transferências enviadas. Se "Material" estiver definido, ele tem prioridade sobre "Tipo". "Variação" = estoque final do mês − estoque inicial do mês (saldo final do mês anterior): positivo (verde) é aumento do estoque; negativo (vermelho) é redução.</div>'+
     '</div>'+
-    '<div class="pcp-card" style="padding:0;overflow:auto"><table class="pcp-table"><thead><tr><th>Mês</th><th>Estoque Inicial</th><th>+ Compras</th><th>− Produção</th><th>= Estoque Final</th><th>Valor (R$)</th></tr></thead><tbody>'+rowsHtml+'</tbody></table></div>';
+    '<div class="pcp-card" style="padding:0;overflow:auto"><table class="pcp-table"><thead><tr><th>Mês</th><th>Estoque Inicial</th><th>+ Compras</th><th>− Produção</th><th>= Estoque Final</th><th>Valor (R$)</th><th title="Estoque final do mês − estoque inicial (saldo do mês anterior)">Variação (Final − Inicial)</th></tr></thead><tbody>'+rowsHtml+'</tbody></table></div>';
 }
 
 /* ============================== DASHBOARD ============================== */
@@ -12677,54 +12732,153 @@ function gruposDoStage(stage){ return stage==="perfilar" ? GRUPOS_PERFILAR : GRU
 function grupoDoTipoNoStage(stage, tipo){ return stage==="perfilar" ? grupoPerfilarDoTipo(tipo) : grupoColagemDoTipo(tipo); }
 /* Produção do Perfilar por grupo, mês a mês. Metragem do pedido (sem o Fator Produção Perfilar),
    igual à pizza da Colagem e à Previsão de Corte — assim a pizza bate com a lista de lançamentos. */
-function producaoPerfilarPorGrupo(ano){
+/* ---- Perfilar por grupo: medida (metros ou R$) e fase (produzido no Perfilar ou pedido entregue) ----
+   Medida "rs" = valor da matéria-prima do pedido: Cor Sup. + Cor Inf. (metragem × valor unitário
+   de cada bobina) + EPS (metragem × fator × valor unitário) — mesmo cálculo da "Baixa de estoque
+   prevista" do formulário do pedido, com o valor unitário (custo médio) atual de cada material.
+   Fase "perfilar" = segue a base da tela (concluídas / programado), pela data do Perfilar;
+   fase "entregue" = só pedidos já entregues, pela data em que foram entregues. */
+function perfFase(){ return STATE.acompFiltro.perfFase==="entregue" ? "entregue" : "perfilar"; }
+/* "m" = metros · "venda" = Valor da Venda do pedido · "custo" = custo da matéria-prima. */
+function perfMedida(){ const v = STATE.acompFiltro.perfMedida; return (v==="custo"||v==="preco") ? v : ((v==="venda"||v==="rs") ? "venda" : "m"); }
+function updateAcompPerf(key, val){ STATE.acompFiltro[key] = val; renderScreen(); }
+function valorMaterialPedido(p){
+  const met = Number(p.metragem||0);
+  const vu = function(id){ const m = id && STATE.materiais.find(function(x){ return x.id===id; }); return m ? Number(m.valorUnitario||0) : 0; };
+  let v = 0;
+  if(p.corSupId) v += met*vu(p.corSupId);
+  if(p.corInfId) v += met*vu(p.corInfId);
+  if(p.epsId){ const m = STATE.materiais.find(function(x){ return x.id===p.epsId; }); if(m) v += met*Number(m.fator||1)*Number(m.valorUnitario||0); }
+  return v;
+}
+function medidaPerfilarDoPedido(p){
+  const md = perfMedida();
+  if(md==="custo") return valorMaterialPedido(p);
+  if(md==="venda") return valorVendaDoPedido(p) || 0;
+  return Number(p.metragem||0);
+}
+/* Data que posiciona o pedido no gráfico conforme a fase escolhida ("" = fica de fora). */
+function dataRefPerfilarFase(p){
   const f = STATE.acompFiltro;
-  const res = {};
-  GRUPOS_PERFILAR.forEach(function(g){ res[g.key] = new Array(12).fill(0); });
+  if(perfFase()==="entregue") return (p.etapaAtual==="entregue" && p.dataEntregue) ? p.dataEntregue : "";
+  if(f.base==="concl" && !stageConcluido(p, "perfilar")) return "";
+  return dataBaseProducao(p, "perfilar", f.base);
+}
+function perfFmtV(v){ return perfMedida()!=="m" ? fmtBRL(v) : fmtNum(v)+" m"; }
+function perfFmtCurto(v){ return perfMedida()!=="m" ? fmtBRLCurto(v) : fmtNumCard(v); }
+/* Botões de Medida e Fase — compartilhados pelos dois cartões (barras e pizza). */
+function perfilarControlesHtml(comPreco){
+  const seg = function(key, atual, v, label){
+    const on = atual===v;
+    return '<button type="button" class="btn '+(on?"btn-primary":"btn-ghost")+'" style="padding:5px 11px;font-size:12px" onclick="updateAcompPerf(\''+key+'\',\''+v+'\')">'+label+'</button>';
+  };
+  const rot = function(t){ return '<span style="font-size:11px;color:'+COLORS.textMuted+';margin-right:4px">'+t+'</span>'; };
+  return '<div class="no-print" style="display:flex;gap:14px;align-items:center;flex-wrap:wrap">'+
+    '<div style="display:flex;gap:4px;align-items:center">'+rot("Medida")+seg("perfMedida",perfMedida(),"m","Metros")+seg("perfMedida",perfMedida(),"venda","Valor da venda (R$)")+(comPreco?seg("perfMedida",perfMedida(),"preco","Preço médio (R$/m)"):"")+seg("perfMedida",perfMedida(),"custo","Custo mat.-prima (R$)")+'</div>'+
+    '<div style="display:flex;gap:4px;align-items:center">'+rot("Fase")+seg("perfFase",perfFase(),"perfilar","Produzido no Perfilar")+seg("perfFase",perfFase(),"entregue","Pedido entregue")+'</div>'+
+  '</div>';
+}
+/* Aviso quando, em "Valor da venda", há pedidos sem valor cadastrado (entram como R$ 0). */
+function perfAvisoSemVendaHtml(qtd, quando){
+  if(perfMedida()!=="venda" || !(qtd>0)) return "";
+  return '<div style="font-size:12px;color:#8A5A00;background:#C98A0018;border:1px solid #C98A0055;border-radius:8px;padding:6px 10px;margin-bottom:10px">'+
+    icon("alert",13,"#C98A00")+' '+qtd+' pedido'+(qtd===1?'':'s')+' '+quando+' sem Valor da Venda cadastrado — entra'+(qtd===1?'':'m')+' como R$ 0. Clique no gráfico para ver e editar os pedidos.</div>';
+}
+function perfFaseChipHtml(){
+  const md = perfMedida();
+  const txt = (perfFase()==="entregue" ? "Entregues" : "Produzido")+(md==="venda" ? " · R$ venda" : (md==="custo" ? " · R$ custo MP" : (md==="preco" ? " · preço médio" : "")));
+  return '<span style="font-size:10px;font-weight:700;letter-spacing:.03em;text-transform:uppercase;color:#fff;background:'+(perfFase()==="entregue"?COLORS.green:"#C98A00")+';padding:2px 8px;border-radius:10px">'+txt+'</span>';
+}
+/* Detalhe por grupo e mês: metragem, receita (Valor da Venda), metragem dos pedidos que têm
+   valor (base do preço médio) e custo de matéria-prima. Base dos gráficos do Perfilar. */
+function perfilarGrupoDetalhe(ano){
+  const f = STATE.acompFiltro;
+  const z = function(){ return new Array(12).fill(0); };
+  const res = {_semVenda:z()};
+  GRUPOS_PERFILAR.forEach(function(g){ res[g.key] = {m:z(), venda:z(), mComVenda:z(), custo:z()}; });
   STATE.pedidos.forEach(function(p){
-    if(f.base==="concl" && !stageConcluido(p, "perfilar")) return;
-    const dataRef = dataBaseProducao(p, "perfilar", f.base);
+    const dataRef = dataRefPerfilarFase(p);
     if(!dataRef || dataRef.slice(0,4)!==String(ano)) return;
     if(f.maquinaId && p.equipamentoId!==f.maquinaId) return;
-    const m = Number(dataRef.slice(5,7));
-    if(!(m>=1 && m<=12)) return;
-    res[grupoPerfilarDoTipo(p.tipo)][m-1] += Number(p.metragem||0);
+    const mi = Number(dataRef.slice(5,7))-1;
+    if(!(mi>=0 && mi<=11)) return;
+    const d = res[grupoPerfilarDoTipo(p.tipo)];
+    const met = Number(p.metragem||0), vv = valorVendaDoPedido(p);
+    d.m[mi] += met;
+    d.custo[mi] += valorMaterialPedido(p);
+    if(vv===null) res._semVenda[mi] += 1;
+    else { d.venda[mi] += vv; d.mComVenda[mi] += met; }
   });
   return res;
 }
-/* Perfilar por grupo — barras mês a mês (uma coluna por grupo, com rótulo), mesmo desenho do
-   gráfico "Colagem por grupo de produto", com o grupo Simples junto. Clique abre os lançamentos.
-   Modo "m" = metragem; modo "pct" = % de cada grupo no total do mês. A última coluna, "Média",
-   é a média do ano: em m, a média mensal de cada grupo (só meses com produção); em %, a
-   participação de cada grupo no total do ano. */
+/* Arrays simples (um número por mês, por grupo) na medida pedida — usado pela pizza.
+   Preço médio não se soma nem vira %, então a pizza usa a receita nesse caso. */
+function producaoPerfilarPorGrupo(ano, medida){
+  const det = perfilarGrupoDetalhe(ano);
+  let md = medida || perfMedida();
+  if(md==="preco") md = "venda";
+  const campo = md==="venda" ? "venda" : (md==="custo" ? "custo" : "m");
+  const res = {_semVenda:det._semVenda};
+  GRUPOS_PERFILAR.forEach(function(g){ res[g.key] = det[g.key][campo].slice(); });
+  return res;
+}
+function fmtPrecoM(v){ return fmtBRL(v)+"/m"; }
+/* Perfilar por grupo — barras mês a mês (uma coluna por grupo, com rótulo). Clique abre os
+   lançamentos. Medidas: metros, valor da venda, custo de matéria-prima ou preço médio de venda
+   (receita ÷ metragem). "Ver em %" = participação de cada grupo no total do mês (não vale para
+   preço médio). A tabela opcional mostra metragem, receita e preço médio por grupo e mês. */
 function updateAcompPerfGruposModo(val){ STATE.acompFiltro.perfGruposModo = val; renderScreen(); }
-function updateAcompPerfGruposModo(val){ STATE.acompFiltro.perfGruposModo = val; renderScreen(); }
+function toggleAcompPerfTabela(){ STATE.acompFiltro.perfTabela = !STATE.acompFiltro.perfTabela; renderScreen(); }
 function perfilarGruposBarrasCardHtml(ano){
-  const dados = producaoPerfilarPorGrupo(ano);
-  const grupos = GRUPOS_PERFILAR.filter(function(g){ return g.key!=="outros" || dados.outros.some(function(v){ return v>0; }); });
-  const modoPct = STATE.acompFiltro.perfGruposModo==="pct";
+  const det = perfilarGrupoDetalhe(ano);
+  const md = perfMedida();
+  const ehPreco = md==="preco";
+  const emRS = md!=="m";
+  const campo = md==="venda" ? "venda" : (md==="custo" ? "custo" : "m");
+  const grupos = GRUPOS_PERFILAR.filter(function(g){ return g.key!=="outros" || det.outros.m.some(function(v){ return v>0; }); });
+  const modoPct = !ehPreco && STATE.acompFiltro.perfGruposModo==="pct";
   const cor = "#C98A00";
   const hoje = new Date();
   const mesHoje = (Number(ano)===hoje.getFullYear()) ? (hoje.getMonth()+1) : 0;
-  const totais = MESES.map(function(n,i){ return grupos.reduce(function(s2,g){ return s2+dados[g.key][i]; },0); });
-  const totalAno = totais.reduce(function(a,b){ return a+b; },0);
+  const soma = function(arr){ return arr.reduce(function(a,b){ return a+b; },0); };
+  const div = function(a,b){ return b>0 ? a/b : 0; };
+  /* Valor de um grupo num mês, do mês (todos os grupos), do grupo no ano e do ano — na medida
+     escolhida. Preço médio sempre é receita ÷ metragem (nunca soma ou média de médias). */
+  const vGM = function(g,i){ const d = det[g.key]; return ehPreco ? div(d.venda[i], d.mComVenda[i]) : d[campo][i]; };
+  const vM = function(i){
+    if(ehPreco) return div(grupos.reduce(function(s2,g){ return s2+det[g.key].venda[i]; },0), grupos.reduce(function(s2,g){ return s2+det[g.key].mComVenda[i]; },0));
+    return grupos.reduce(function(s2,g){ return s2+det[g.key][campo][i]; },0);
+  };
+  const vGAno = function(g){ const d = det[g.key]; return ehPreco ? div(soma(d.venda), soma(d.mComVenda)) : soma(d[campo]); };
+  const fmtV = function(v){ return ehPreco ? fmtPrecoM(v) : perfFmtV(v); };
+  const fmtCurto = function(v){ return ehPreco ? fmtBRL(v) : perfFmtCurto(v); };
+  const metrosMes = MESES.map(function(n,i){ return grupos.reduce(function(s2,g){ return s2+det[g.key].m[i]; },0); });
+  const totais = MESES.map(function(n,i){ return vM(i); });
+  const totalAno = ehPreco ? div(grupos.reduce(function(s2,g){ return s2+soma(det[g.key].venda); },0), grupos.reduce(function(s2,g){ return s2+soma(det[g.key].mComVenda); },0)) : soma(totais);
+  const somaAditiva = MESES.map(function(n,i){ return grupos.reduce(function(s2,g){ return s2+det[g.key][campo][i]; },0); });
   /* Média do ano = total ÷ meses com produção (mesmo critério do "Média por mês produzido"). */
-  const mesesComProd = totais.filter(function(v){ return v>0; }).length;
+  const mesesComProd = metrosMes.filter(function(v){ return v>0; }).length;
   const mediaMes = mesesComProd>0 ? totalAno/mesesComProd : 0;
   const pctTxt = function(v){ return String(Math.round(v*10)/10).replace(".",",")+"%"; };
-  const valorDe = function(g,i){ const v = dados[g.key][i]; return modoPct ? (totais[i]>0 ? v/totais[i]*100 : 0) : v; };
+  const pctDe = function(g,i){ return somaAditiva[i]>0 ? det[g.key][campo][i]/somaAditiva[i]*100 : 0; };
+  const valorDe = function(g,i){ return modoPct ? pctDe(g,i) : vGM(g,i); };
   const maxValor = Math.max.apply(null, [modoPct?10:1].concat.apply([], grupos.map(function(g){ return MESES.map(function(n,i){ return valorDe(g,i); }); })));
   const escala = modoPct ? 120 : maxValor*1.22;
+  /* Linha de detalhe (sempre os três números) usada nas dicas ao passar o mouse. */
+  const detTxt = function(m, venda, mCV){
+    return fmtNum(m)+" m · venda "+fmtBRL(venda)+" · preço médio "+(mCV>0 ? fmtPrecoM(venda/mCV) : "—");
+  };
   const barras = MESES.map(function(nome,i){
     const futuro = mesHoje>0 && (i+1)>mesHoje;
-    const tip = nome+"/"+ano+" — "+grupos.map(function(g){ return g.label+": "+fmtNum(dados[g.key][i])+" m ("+pctTxt(totais[i]>0?dados[g.key][i]/totais[i]*100:0)+")"; }).join(" · ")+" · Total: "+fmtNum(totais[i])+" m";
+    const tip = nome+"/"+ano+" — "+grupos.map(function(g){ const d = det[g.key]; return g.label+": "+detTxt(d.m[i], d.venda[i], d.mComVenda[i]); }).join(" | ");
     return '<div class="chart-col chart-col-click" title="'+escapeAttr(tip+" — clique para ver os lançamentos")+'" onclick="openColagemDrill(\''+ano+'\',\''+pad2(i+1)+'\',\'\',\'perfilar\')" style="flex-direction:row;align-items:flex-end;justify-content:center;gap:2px;opacity:'+(futuro?0.4:1)+'">'+
       grupos.map(function(g){
-        const vm = dados[g.key][i];
+        const d = det[g.key];
+        const vm = vGM(g,i);
         const v = valorDe(g,i);
         const h = escala>0 ? Math.min(100,(v/escala)*100) : 0;
-        const rot = modoPct ? pctTxt(v) : fmtNumCard(vm);
-        return '<div class="cg-bar-click" title="'+escapeAttr(g.label+" · "+nome+"/"+ano+": "+fmtNum(vm)+" m · "+pctTxt(totais[i]>0?vm/totais[i]*100:0)+" do mês — clique para ver os lançamentos")+'" onclick="event.stopPropagation();openColagemDrill(\''+ano+'\',\''+pad2(i+1)+'\',\''+g.key+'\',\'perfilar\')" style="flex:1 1 0;max-width:16px;height:100%;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;cursor:pointer">'+
+        const rot = modoPct ? pctTxt(v) : fmtCurto(vm);
+        return '<div class="cg-bar-click" title="'+escapeAttr(g.label+" · "+nome+"/"+ano+": "+detTxt(d.m[i], d.venda[i], d.mComVenda[i])+(!ehPreco?" · "+pctTxt(pctDe(g,i))+" do mês":"")+" — clique para ver os lançamentos")+'" onclick="event.stopPropagation();openColagemDrill(\''+ano+'\',\''+pad2(i+1)+'\',\''+g.key+'\',\'perfilar\')" style="flex:1 1 0;max-width:16px;height:100%;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;cursor:pointer">'+
           (vm>0 ? '<div style="font-size:'+rf(9)+';font-weight:700;color:'+g.cor+';writing-mode:vertical-rl;transform:rotate(180deg);margin-bottom:2px;white-space:nowrap">'+rot+'</div>' : '')+
           '<div class="chart-bar" style="width:100%;height:'+h+'%;background:'+(vm===0?"var(--steel-border)":g.cor)+'"></div></div>';
       }).join("")+
@@ -12732,41 +12886,92 @@ function perfilarGruposBarrasCardHtml(ano){
   }).join("");
   const rotulos = MESES.map(function(nome,i){
     return '<div class="chart-day" style="flex:1;text-align:center;'+((i+1)===mesHoje?"font-weight:700;color:"+COLORS.brand:"")+'">'+nome.slice(0,3)+
-      (totais[i]>0 ? '<div style="font-size:'+rf(10)+';font-weight:700;color:var(--text)">'+fmtNumCard(totais[i])+'</div>' : '')+'</div>';
+      (totais[i]>0 ? '<div style="font-size:'+rf(10)+';font-weight:700;color:var(--text)">'+fmtCurto(totais[i])+'</div>' : '')+'</div>';
   }).join("");
+  const somaAditivaAno = soma(somaAditiva);
   const legenda = grupos.map(function(g){
-    const tot = dados[g.key].reduce(function(a,b){return a+b;},0);
-    const pct = totalAno>0 ? tot/totalAno*100 : 0;
-    const mediaG = mesesComProd>0 ? tot/mesesComProd : 0;
-    return '<span class="cg-leg-click" title="'+escapeAttr(g.desc+" — clique para ver os lançamentos do ano")+'" onclick="openColagemDrill(\''+ano+'\',\'\',\''+g.key+'\',\'perfilar\')" style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;padding:3px 8px;border-radius:14px"><span style="width:11px;height:11px;border-radius:3px;background:'+g.cor+'"></span><strong>'+g.label+'</strong> <span style="color:'+COLORS.textMuted+'">'+
-      (modoPct ? pctTxt(pct)+' do ano · '+fmtNum(tot)+' m' : fmtNum(tot)+' m no ano ('+pctTxt(pct)+')')+' · média '+fmtNum(mediaG)+' m/mês</span></span>';
+    const tot = vGAno(g);
+    let txt;
+    if(ehPreco){
+      txt = fmtPrecoM(tot)+' no ano · '+fmtNum(soma(det[g.key].m))+' m · venda '+fmtBRL(soma(det[g.key].venda));
+    } else {
+      const pct = somaAditivaAno>0 ? tot/somaAditivaAno*100 : 0;
+      const mediaG = mesesComProd>0 ? tot/mesesComProd : 0;
+      txt = (modoPct ? pctTxt(pct)+' do ano · '+perfFmtV(tot) : perfFmtV(tot)+' no ano ('+pctTxt(pct)+')')+' · média '+perfFmtV(mediaG)+'/mês';
+    }
+    return '<span class="cg-leg-click" title="'+escapeAttr(g.desc+" — clique para ver os lançamentos do ano")+'" onclick="openColagemDrill(\''+ano+'\',\'\',\''+g.key+'\',\'perfilar\')" style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;padding:3px 8px;border-radius:14px"><span style="width:11px;height:11px;border-radius:3px;background:'+g.cor+'"></span><strong>'+g.label+'</strong> <span style="color:'+COLORS.textMuted+'">'+txt+'</span></span>';
   }).join("");
   const stat = function(rot, val, c){ return '<div class="chart-stat"><div class="stat-label">'+rot+'</div><div class="chart-stat-value" style="font-family:\'Space Grotesk\',sans-serif;font-size:19px;font-weight:700;'+(c?"color:"+c:"")+'">'+val+'</div></div>'; };
   const melhorI = totais.reduce(function(b,v,i){ return v>totais[b]?i:b; },0);
+  const metrosAno = soma(metrosMes);
+  const vendaAno = grupos.reduce(function(s2,g){ return s2+soma(det[g.key].venda); },0);
   const stats = '<div class="chart-stats-row" style="display:flex;gap:22px;flex-wrap:wrap;margin-bottom:12px">'+
-    stat("Total no ano", fmtNum(totalAno)+" m", cor)+
-    stat("Média do ano (por mês produzido)", fmtNum(mediaMes)+" m")+
-    stat("Melhor mês", totalAno>0 ? MESES[melhorI]+" · "+fmtNumCard(totais[melhorI])+" m" : "—")+
-    stat("Meses com produção", String(mesesComProd))+
+    (ehPreco
+      ? stat("Preço médio no ano", totalAno>0 ? fmtPrecoM(totalAno) : "—", cor)+
+        stat("Receita no ano", fmtBRL(vendaAno))+
+        stat("Metragem no ano", fmtNum(metrosAno)+" m")+
+        stat("Maior preço médio", totalAno>0 ? MESES[melhorI]+" · "+fmtPrecoM(totais[melhorI]) : "—")
+      : stat("Total no ano", perfFmtV(totalAno), cor)+
+        stat("Média do ano (por mês "+(perfFase()==="entregue"?"com entrega":"produzido")+")", perfFmtV(mediaMes))+
+        stat("Melhor mês", totalAno>0 ? MESES[melhorI]+" · "+(emRS ? fmtBRLCurto(totais[melhorI]) : fmtNumCard(totais[melhorI])+" m") : "—")+
+        stat(perfFase()==="entregue" ? "Meses com entrega" : "Meses com produção", String(mesesComProd)))+
   '</div>';
   const modoBtn = function(v, label){
     const on = (modoPct?"pct":"qtd")===v;
     return '<button type="button" class="btn '+(on?"btn-primary":"btn-ghost")+'" style="padding:5px 12px;font-size:12px" onclick="updateAcompPerfGruposModo(\''+v+'\')">'+label+'</button>';
   };
+  const tabelaOn = !!STATE.acompFiltro.perfTabela;
+  const labelQtd = md==="m" ? "Quantidade (m)" : (ehPreco ? "R$/m" : "Valor (R$)");
   return '<div class="pcp-card chart-card" style="margin-bottom:16px">'+
     '<div class="chart-card-header" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px">'+
       '<div style="display:flex;align-items:center;gap:9px">'+icon("calendar",17,cor)+
-        '<h3 class="chart-card-title" style="font-family:\'Space Grotesk\',sans-serif;font-size:15.5px;font-weight:600;margin:0">Perfilar por grupo de produto — mês a mês ('+(modoPct?"% do mês":"m")+')</h3>'+
+        '<h3 class="chart-card-title" style="font-family:\'Space Grotesk\',sans-serif;font-size:15.5px;font-weight:600;margin:0">Perfilar por grupo de produto — mês a mês ('+(modoPct?"% do mês":(ehPreco?"R$/m":(emRS?"R$":"m")))+')</h3>'+perfFaseChipHtml()+
         '<span style="font-size:10px;font-weight:700;letter-spacing:.03em;text-transform:uppercase;color:'+COLORS.textMuted+';background:var(--panel-alt);padding:2px 8px;border-radius:10px">'+ano+'</span></div>'+
-      '<div class="no-print" style="display:flex;gap:4px;align-items:center"><span style="font-size:11px;color:'+COLORS.textMuted+';margin-right:4px">Ver em</span>'+modoBtn("qtd","Quantidade (m)")+modoBtn("pct","%")+'</div>'+
+      '<div class="no-print" style="display:flex;gap:14px;align-items:center;flex-wrap:wrap">'+perfilarControlesHtml(true)+
+        '<div style="display:flex;gap:4px;align-items:center"><span style="font-size:11px;color:'+COLORS.textMuted+';margin-right:4px">Ver em</span>'+modoBtn("qtd",labelQtd)+(ehPreco?'':modoBtn("pct","%"))+'</div>'+
+        '<button type="button" class="btn '+(tabelaOn?"btn-primary":"btn-ghost")+'" style="padding:5px 12px;font-size:12px" onclick="toggleAcompPerfTabela()" title="Mostra, por grupo e mês, a metragem, o valor da venda e o preço médio">'+icon("barChart",13)+' Tabela: m · R$ · R$/m</button>'+
+      '</div>'+
     '</div>'+
     stats+
+    perfAvisoSemVendaHtml(soma(det._semVenda), "no ano")+
     '<div style="display:flex;gap:16px;flex-wrap:wrap;margin-bottom:12px">'+legenda+'</div>'+
     '<div class="chart-wrap" style="height:250px">'+chartGridlinesHtml(escala, modoPct?"%":"")+barras+'</div>'+
     '<div class="chart-days" style="display:flex">'+rotulos+'</div>'+
+    (tabelaOn ? perfilarTabelaResumoHtml(det, grupos, ano) : '')+
     '<p class="no-print" style="font-size:11px;color:'+COLORS.textMuted+';margin:8px 0 0">'+
-      (modoPct ? 'Valor em cima de cada coluna = participação do grupo no total do mês (soma 100% por mês)' : 'Valor em cima de cada coluna = metragem do grupo')+
-      '; número embaixo do mês = total do mês em metros. Média do ano = total ÷ meses com produção. Clique numa barra, num mês ou num grupo da legenda para ver, editar ou excluir os lançamentos.</p>'+
+      (modoPct ? 'Valor em cima de cada coluna = participação do grupo no total do mês (soma 100% por mês)' : 'Valor em cima de cada coluna = '+(ehPreco?'preço médio de venda do grupo':(emRS?'valor do grupo':'metragem do grupo')))+
+      '; número embaixo do mês = '+(ehPreco?'preço médio do mês (todos os grupos)':'total do mês '+(emRS?'em R$':'em metros'))+'. '+
+      (ehPreco ? 'Preço médio = receita dos pedidos ÷ metragem desses pedidos (só pedidos com Valor da Venda cadastrado). ' : 'Média do ano = total ÷ meses com '+(perfFase()==="entregue"?'entrega':'produção')+'. ')+
+      (perfFase()==="entregue" ? 'Fase "Pedido entregue": só pedidos já entregues, no mês da entrega. ' : 'Fase "Produzido no Perfilar": pela data do Perfilar, conforme a base da tela. ')+
+      (md==="venda" ? 'Valor = "Valor da Venda" cadastrado no pedido. ' : '')+
+      (md==="custo" ? 'Valor = matéria-prima do pedido (Cor Sup. + Cor Inf. + EPS × fator) pelo valor unitário atual de cada material. ' : '')+
+      'Passe o mouse numa barra para ver metragem, venda e preço médio. Clique numa barra, num mês ou num grupo da legenda para ver, editar ou excluir os lançamentos.</p>'+
+  '</div>';
+}
+/* Tabela opcional do gráfico de barras: grupo × mês (só meses com produção) + Ano, com
+   metragem, valor da venda e preço médio (receita ÷ metragem dos pedidos com valor). */
+function perfilarTabelaResumoHtml(det, grupos, ano){
+  const soma = function(arr){ return arr.reduce(function(a,b){ return a+b; },0); };
+  const meses = []; for(let i=0;i<12;i++){ if(grupos.some(function(g){ return det[g.key].m[i]>0; })) meses.push(i); }
+  if(meses.length===0) return '<div style="font-size:12px;color:'+COLORS.textMuted+';margin-top:12px">Sem lançamentos no ano para montar a tabela.</div>';
+  const cel = function(m, venda, mCV, forte){
+    return '<td style="text-align:right;font-family:\'IBM Plex Mono\',monospace;font-size:11.5px;white-space:nowrap;line-height:1.45;'+(forte?"font-weight:700;background:var(--panel-alt)":"")+'">'+
+      fmtNum(m)+' m<br><span style="color:'+COLORS.brand+'">'+fmtBRL(venda)+'</span><br><span style="color:#C98A00;font-weight:700">'+(mCV>0 ? fmtPrecoM(venda/mCV) : '—')+'</span></td>';
+  };
+  const linhaGrupo = function(g){
+    const d = det[g.key];
+    return '<tr><td style="white-space:nowrap"><span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:'+g.cor+';margin-right:6px"></span><strong>'+g.label+'</strong></td>'+
+      meses.map(function(i){ return cel(d.m[i], d.venda[i], d.mComVenda[i]); }).join("")+
+      cel(soma(d.m), soma(d.venda), soma(d.mComVenda), true)+'</tr>';
+  };
+  const tot = function(campo, i){ return grupos.reduce(function(s2,g){ return s2+(i===undefined ? soma(det[g.key][campo]) : det[g.key][campo][i]); },0); };
+  const linhaTotal = '<tr style="background:var(--panel-alt);font-weight:700"><td>Total</td>'+
+    meses.map(function(i){ return cel(tot("m",i), tot("venda",i), tot("mComVenda",i), true); }).join("")+
+    cel(tot("m"), tot("venda"), tot("mComVenda"), true)+'</tr>';
+  return '<div style="margin-top:14px;overflow:auto">'+
+    '<table class="pcp-table" style="width:100%"><thead><tr><th>Grupo</th>'+meses.map(function(i){ return '<th style="text-align:right">'+MESES[i].slice(0,3)+'</th>'; }).join("")+'<th style="text-align:right">Ano '+ano+'</th></tr></thead>'+
+    '<tbody>'+grupos.map(linhaGrupo).join("")+linhaTotal+'</tbody></table>'+
+    '<div style="font-size:11px;color:'+COLORS.textMuted+';margin-top:6px">Em cada célula: metragem · <span style="color:'+COLORS.brand+'">valor da venda</span> · <span style="color:#C98A00;font-weight:700">preço médio (R$/m)</span>. Preço médio = receita ÷ metragem, só com os pedidos que têm Valor da Venda.</div>'+
   '</div>';
 }
 function updateAcompMesPizzaPerf(val){ STATE.acompFiltro.mesPizzaPerf = val; renderScreen(); }
@@ -12778,19 +12983,21 @@ function perfilarPizzaCardHtml(ano){
   const mesPizza = STATE.acompFiltro.mesPizzaPerf || STATE.acompFiltro.mesPizza || STATE.acompFiltro.mes || pad2(hoje.getMonth()+1);
   const iM = Number(mesPizza)-1;
   const cor = "#C98A00";
+  const emRS = perfMedida()!=="m";
+  const pizzaPreco = perfMedida()==="preco";
   const drill = function(g){ return 'openColagemDrill(\''+ano+'\',\''+mesPizza+'\',\''+g+'\',\'perfilar\')'; };
   const fatias = grupos.map(function(g){ return {g:g, v:dados[g.key][iM]}; });
   const totalPizza = fatias.reduce(function(a,b){ return a+b.v; },0);
   let pizzaSvg;
   if(totalPizza<=0){
-    pizzaSvg = '<div style="height:200px;display:flex;align-items:center;justify-content:center;font-size:12px;color:'+COLORS.textMuted+';text-align:center">Sem produção no Perfilar em '+MESES[iM]+'/'+ano+'.</div>';
+    pizzaSvg = '<div style="height:200px;display:flex;align-items:center;justify-content:center;font-size:12px;color:'+COLORS.textMuted+';text-align:center">'+(perfFase()==="entregue"?"Nenhum pedido entregue":"Sem produção no Perfilar")+' em '+MESES[iM]+'/'+ano+'.</div>';
   } else {
     const R = 90, C = 100; let ang = -Math.PI/2; let paths = "";
     const comValor = fatias.filter(function(x){ return x.v>0; });
     comValor.forEach(function(x){
       const frac = x.v/totalPizza;
       const pct = Math.round(frac*1000)/10;
-      const tip = x.g.label+": "+fmtNum(x.v)+" m ("+String(pct).replace(".",",")+"%)";
+      const tip = x.g.label+": "+perfFmtV(x.v)+" ("+String(pct).replace(".",",")+"%)";
       if(comValor.length===1){
         paths += '<circle class="cg-slice" onclick="'+drill(x.g.key)+'" cx="'+C+'" cy="'+C+'" r="'+R+'" fill="'+x.g.cor+'" stroke="var(--panel)" stroke-width="2"><title>'+escapeHtml(tip+" — clique para ver os lançamentos")+'</title></circle>';
       } else {
@@ -12809,7 +13016,7 @@ function perfilarPizzaCardHtml(ano){
     });
     const centro = '<circle cx="'+C+'" cy="'+C+'" r="'+(R*0.5)+'" fill="var(--panel)" style="pointer-events:none"/>'+
       '<text x="'+C+'" y="'+(C-6)+'" text-anchor="middle" style="font-size:10px;fill:'+COLORS.textMuted+';font-weight:600;letter-spacing:.04em;pointer-events:none">TOTAL</text>'+
-      '<text x="'+C+'" y="'+(C+12)+'" text-anchor="middle" style="font-size:15px;font-weight:700;fill:var(--text);font-family:\'Space Grotesk\',sans-serif;pointer-events:none">'+fmtNumCard(totalPizza)+' m</text>';
+      '<text x="'+C+'" y="'+(C+12)+'" text-anchor="middle" style="font-size:'+(emRS?12:15)+'px;font-weight:700;fill:var(--text);font-family:\'Space Grotesk\',sans-serif;pointer-events:none">'+(emRS?fmtBRLCurto(totalPizza):fmtNumCard(totalPizza)+' m')+'</text>';
     pizzaSvg = '<svg class="cg-pizza-svg" viewBox="0 0 200 200" style="width:210px;height:210px;display:block;margin:0 auto">'+paths+labels+centro+'</svg>';
   }
   const pizzaLegenda = fatias.map(function(x){
@@ -12817,18 +13024,21 @@ function perfilarPizzaCardHtml(ano){
     return '<div class="cg-row-click" onclick="'+drill(x.g.key)+'" title="Clique para ver os lançamentos" style="display:flex;align-items:center;gap:8px;font-size:12.5px;padding:5px 6px;border-bottom:1px solid var(--steel-border);cursor:pointer;border-radius:5px">'+
       '<span style="width:11px;height:11px;border-radius:3px;background:'+x.g.cor+';flex:none"></span>'+
       '<span style="flex:1" title="'+escapeAttr(x.g.desc)+'"><strong>'+x.g.label+'</strong><br><span style="font-size:10.5px;color:'+COLORS.textMuted+'">'+escapeHtml(x.g.desc)+'</span></span>'+
-      '<span style="font-family:\'IBM Plex Mono\',monospace;text-align:right">'+fmtNum(x.v)+' m<br><strong style="color:'+x.g.cor+'">'+String(pct).replace(".",",")+'%</strong></span>'+
+      '<span style="font-family:\'IBM Plex Mono\',monospace;text-align:right">'+perfFmtV(x.v)+'<br><strong style="color:'+x.g.cor+'">'+String(pct).replace(".",",")+'%</strong></span>'+
     '</div>';
   }).join("")+
-    '<div class="cg-row-click" onclick="'+drill("")+'" title="Clique para ver todos os lançamentos do mês" style="display:flex;justify-content:space-between;font-size:12.5px;padding:6px 6px 0;cursor:pointer;border-radius:5px"><strong>Total</strong><strong style="font-family:\'IBM Plex Mono\',monospace">'+fmtNum(totalPizza)+' m</strong></div>';
+    '<div class="cg-row-click" onclick="'+drill("")+'" title="Clique para ver todos os lançamentos do mês" style="display:flex;justify-content:space-between;font-size:12.5px;padding:6px 6px 0;cursor:pointer;border-radius:5px"><strong>Total</strong><strong style="font-family:\'IBM Plex Mono\',monospace">'+perfFmtV(totalPizza)+'</strong></div>';
   return '<div class="pcp-card chart-card" style="margin-bottom:16px">'+
     '<div class="chart-card-header" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px">'+
       '<div style="display:flex;align-items:center;gap:9px">'+icon("calendar",17,cor)+
-        '<h3 class="chart-card-title" style="font-family:\'Space Grotesk\',sans-serif;font-size:15.5px;font-weight:600;margin:0">Perfilar — % de cada grupo no mês (com Simples)</h3>'+
+        '<h3 class="chart-card-title" style="font-family:\'Space Grotesk\',sans-serif;font-size:15.5px;font-weight:600;margin:0">Perfilar — % de cada grupo no mês (com Simples)'+(emRS?' — R$':'')+'</h3>'+perfFaseChipHtml()+
         '<span style="font-size:10px;font-weight:700;letter-spacing:.03em;text-transform:uppercase;color:'+COLORS.textMuted+';background:var(--panel-alt);padding:2px 8px;border-radius:10px">'+MESES[iM]+'/'+ano+'</span></div>'+
-      '<div class="no-print" style="min-width:150px"><label class="field-label">Mês da pizza</label><select class="field-select" onchange="updateAcompMesPizzaPerf(this.value)">'+
-        MESES.map(function(nome,i){ return '<option value="'+pad2(i+1)+'" '+(mesPizza===pad2(i+1)?"selected":"")+'>'+nome+'</option>'; }).join("")+'</select></div>'+
+      '<div class="no-print" style="display:flex;gap:14px;align-items:flex-end;flex-wrap:wrap">'+perfilarControlesHtml()+
+      '<div style="min-width:150px"><label class="field-label">Mês da pizza</label><select class="field-select" onchange="updateAcompMesPizzaPerf(this.value)">'+
+        MESES.map(function(nome,i){ return '<option value="'+pad2(i+1)+'" '+(mesPizza===pad2(i+1)?"selected":"")+'>'+nome+'</option>'; }).join("")+'</select></div></div>'+
     '</div>'+
+    (pizzaPreco ? '<div style="font-size:11.5px;color:'+COLORS.textMuted+';margin-bottom:8px">Com "Preço médio" escolhido, a pizza mostra a receita (Valor da Venda) de cada grupo — preço médio não se soma em %.</div>' : '')+
+    perfAvisoSemVendaHtml(dados._semVenda[iM], "em "+MESES[iM])+
     '<div style="display:grid;grid-template-columns:minmax(200px,260px) 1fr;gap:24px;align-items:center">'+
       '<div>'+pizzaSvg+'</div>'+
       '<div>'+pizzaLegenda+'</div>'+
@@ -12847,8 +13057,12 @@ function pedidosColagemDoGrafico(ano, mes, grupo, stage){
   const out = [];
   STATE.pedidos.forEach(function(p){
     if(st==="colagem" && !p.temColagem) return;
-    if(f.base==="concl" && !stageConcluido(p, st)) return;
-    const dataRef = dataBaseProducao(p, st, f.base);
+    let dataRef;
+    if(st==="perfilar") dataRef = dataRefPerfilarFase(p);
+    else {
+      if(f.base==="concl" && !stageConcluido(p, st)) return;
+      dataRef = dataBaseProducao(p, st, f.base);
+    }
     if(!dataRef || dataRef.slice(0,4)!==String(ano)) return;
     if(mes && dataRef.slice(5,7)!==mes) return;
     if(f.maquinaId && p.equipamentoId!==f.maquinaId) return;
@@ -12897,9 +13111,15 @@ function renderColagemDrill(manterFoco){
     data:function(x){ return x.dataRef; }, op:function(x){ return String(x.p.op||""); }, cliente:function(x){ return (x.p.cliente||"").toLowerCase(); },
     tipo:function(x){ return (x.p.tipo||"").toLowerCase(); }, maquina:function(x){ return nomeEquip(x.p.equipamentoId).toLowerCase(); },
     metragem:function(x){ return Number(x.p.metragem||0); }, status:function(x){ return stageConcluido(x.p,ST)?1:0; },
+    valor:function(x){ return valorMaterialPedido(x.p); },
+    venda:function(x){ const v = valorVendaDoPedido(x.p); return v===null ? -1 : v; },
   }[D.ordem] || function(x){ return x.dataRef; };
   itens.sort(function(a,b){ const va=chave(a), vb=chave(b); return (va<vb?-1:va>vb?1:0)*D.dir; });
   const totalM = itens.reduce(function(s2,x){ return s2+Number(x.p.metragem||0); },0);
+  const comValor = ST==="perfilar";
+  const totalV = comValor ? itens.reduce(function(s2,x){ return s2+valorMaterialPedido(x.p); },0) : 0;
+  const totalVenda = comValor ? itens.reduce(function(s2,x){ return s2+(valorVendaDoPedido(x.p)||0); },0) : 0;
+  const faseEntregue = ST==="perfilar" && perfFase()==="entregue";
   const concl = itens.filter(function(x){ return stageConcluido(x.p,ST); }).length;
   const pct = totalPeriodoTodos>0 ? Math.round((totalM/totalPeriodoTodos)*1000)/10 : 0;
   const periodoLabel = D.mes ? MESES[Number(D.mes)-1]+"/"+D.ano : "Ano de "+D.ano;
@@ -12921,6 +13141,8 @@ function renderColagemDrill(manterFoco){
       '<td><span style="display:inline-flex;align-items:center;gap:5px"><span style="width:8px;height:8px;border-radius:2px;background:'+g.cor+'"></span>'+escapeHtml(p.tipo||"—")+'</span></td>'+
       '<td>'+escapeHtml(nomeEquip(p.equipamentoId)||"—")+'</td>'+
       '<td style="text-align:right;font-family:\'IBM Plex Mono\',monospace;font-weight:700">'+fmtNum(p.metragem)+'</td>'+
+      (comValor ? '<td style="text-align:right;font-family:\'IBM Plex Mono\',monospace;white-space:nowrap">'+(valorVendaDoPedido(p)===null ? '<span style="color:#C98A00" title="Sem Valor da Venda — clique em Editar para preencher">—</span>' : fmtBRL(valorVendaDoPedido(p)))+'</td>'+
+        '<td style="text-align:right;font-family:\'IBM Plex Mono\',monospace;white-space:nowrap">'+fmtBRL(valorMaterialPedido(p))+'</td>' : '')+
       '<td><span style="font-size:10.5px;font-weight:700;padding:2px 8px;border-radius:10px;white-space:nowrap;background:'+(ok?COLORS.green:"#C98200")+'22;color:'+(ok?COLORS.green:"#C98200")+'">'+(ok?"Concluída":"Em aberto")+'</span></td>'+
       '<td class="no-print"><div style="display:flex;gap:5px">'+
         '<button class="icon-btn" title="Editar pedido" onclick="editarPedidoDoDrill(\''+p.id+'\')">'+icon("edit",13)+'</button>'+
@@ -12934,9 +13156,9 @@ function renderColagemDrill(manterFoco){
       '<div class="modal-card" style="max-width:1080px;padding:0;overflow:hidden;display:flex;flex-direction:column">'+
         '<div style="padding:18px 22px 14px;border-bottom:1px solid var(--steel-border);border-top:4px solid '+cor+'">'+
           '<div class="modal-header" style="margin-bottom:4px"><h3 style="display:flex;align-items:center;gap:8px">'+icon(ST==="perfilar"?"calendar":"layers",17,cor)+'Lançamentos do'+(ST==="perfilar"?"":"a")+' '+nomeEtapa+' — '+(grupoInfo?grupoInfo.label:"Todos os grupos")+'</h3><button type="button" class="icon-btn" onclick="closeModal()">'+icon("x",16)+'</button></div>'+
-          '<div style="font-size:12px;color:'+COLORS.textMuted+';margin-bottom:12px">'+periodoLabel+(grupoInfo?' · '+escapeHtml(grupoInfo.desc):'')+' · Base: '+(STATE.acompFiltro.base==="concl"?"somente etapas concluídas":"programado")+(STATE.acompFiltro.maquinaId?' · Máquina: '+escapeHtml(nomeEquip(STATE.acompFiltro.maquinaId)):'')+'</div>'+
+          '<div style="font-size:12px;color:'+COLORS.textMuted+';margin-bottom:12px">'+periodoLabel+(grupoInfo?' · '+escapeHtml(grupoInfo.desc):'')+' · Base: '+(faseEntregue?"pedidos entregues (data da entrega)":(STATE.acompFiltro.base==="concl"?"somente etapas concluídas":"programado"))+(STATE.acompFiltro.maquinaId?' · Máquina: '+escapeHtml(nomeEquip(STATE.acompFiltro.maquinaId)):'')+'</div>'+
           '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px">'+
-            kpi("Pedidos", itens.length)+kpi("Metragem", fmtNum(totalM)+" m", cor)+kpi("Média por pedido", fmtNum(itens.length?totalM/itens.length:0)+" m")+
+            kpi("Pedidos", itens.length)+kpi("Metragem", fmtNum(totalM)+" m", cor)+(comValor?kpi("Valor da venda", fmtBRL(totalVenda), cor)+kpi("Custo mat.-prima", fmtBRL(totalV)):"")+kpi("Média por pedido", fmtNum(itens.length?totalM/itens.length:0)+" m")+
             kpi("% do período", String(pct).replace(".",",")+"%")+kpi("Concluídos", concl+" / "+itens.length, COLORS.green)+
           '</div>'+
           '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end">'+
@@ -12948,9 +13170,9 @@ function renderColagemDrill(manterFoco){
         '</div>'+
         '<div style="overflow:auto;max-height:52vh;padding:0 22px">'+
           (itens.length===0 ? '<div style="padding:30px 0">'+emptyStateHtml("Nenhum lançamento encontrado para este filtro.")+'</div>' :
-          '<table class="pcp-table" style="width:100%"><thead><tr>'+th("data","Data")+th("op","OP")+th("cliente","Cliente")+th("tipo","Tipo")+th("maquina","Máquina")+th("metragem","Metragem (m)","right")+th("status",nomeEtapa)+'<th class="no-print">Ações</th></tr></thead>'+
+          '<table class="pcp-table" style="width:100%"><thead><tr>'+th("data","Data")+th("op","OP")+th("cliente","Cliente")+th("tipo","Tipo")+th("maquina","Máquina")+th("metragem","Metragem (m)","right")+(comValor?th("venda","Venda (R$)","right")+th("valor","Custo MP (R$)","right"):"")+th("status",nomeEtapa)+'<th class="no-print">Ações</th></tr></thead>'+
           '<tbody>'+linhas+'</tbody>'+
-          '<tfoot><tr><td colspan="5" style="font-weight:700">Total ('+itens.length+' pedido'+(itens.length===1?'':'s')+')</td><td style="text-align:right;font-family:\'IBM Plex Mono\',monospace;font-weight:700;color:'+cor+'">'+fmtNum(totalM)+'</td><td colspan="2"></td></tr></tfoot></table>')+
+          '<tfoot><tr><td colspan="5" style="font-weight:700">Total ('+itens.length+' pedido'+(itens.length===1?'':'s')+')</td><td style="text-align:right;font-family:\'IBM Plex Mono\',monospace;font-weight:700;color:'+cor+'">'+fmtNum(totalM)+'</td>'+(comValor?'<td style="text-align:right;font-family:\'IBM Plex Mono\',monospace;font-weight:700;color:'+cor+'">'+fmtBRL(totalVenda)+'</td><td style="text-align:right;font-family:\'IBM Plex Mono\',monospace;font-weight:700">'+fmtBRL(totalV)+'</td>':'')+'<td colspan="2"></td></tr></tfoot></table>')+
         '</div>'+
         '<div style="padding:12px 22px;border-top:1px solid var(--steel-border);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">'+
           '<span style="font-size:11.5px;color:'+COLORS.textMuted+'">Editar abre o formulário do pedido; ao salvar ou fechar, você volta para esta lista. Excluir estorna o estoque consumido pelo pedido.</span>'+
@@ -14952,7 +15174,7 @@ function montarExcelBackup(){
       "OP": p.op||"", "Cliente": p.cliente||"", "Tipo": p.tipo||"", "Material": p.material||"",
       "Situação": bkNome(STATE.statusOptions, p.situacaoId),
       "Etapa": p.etapaAtual==="entregue" ? "Entregue" : ((STAGE_DEFS[p.etapaAtual]||{}).short||p.etapaAtual||""),
-      "Data Venda": bkData(dataVendaDoPedido(p)), "Data Prog.": bkData(p.dataProg),
+      "Data Venda": bkData(dataVendaDoPedido(p)), "Valor Venda (R$)": valorVendaDoPedido(p)===null ? "" : bkNum(valorVendaDoPedido(p)), "Data Prog.": bkData(p.dataProg),
       "Data Entrega": bkData(p.dataEntrega), "Entregue em": bkData(p.dataEntregue),
       "Cor Sup.": bkNome(mat, p.corSupId), "Cor Inf.": bkNome(mat, p.corInfId), "EPS": bkNome(mat, p.epsId),
       "Cumeeira": p.cumeeira||"", "Metragem (m)": bkNum(p.metragem),
@@ -15652,7 +15874,7 @@ const AUD_TABELA_LABELS = {pedidos:"Pedidos", materiais:"Matéria-Prima", notas:
   transferencias:"Transferências", movimentacoes_estoque:"Movimentações de estoque", materiais_avulsos:"Separação avulsa",
   fator_conversao_historico:"Fator de conversão", cidades:"Cidades", equipamentos:"Equipamentos", motoristas:"Motoristas",
   status_options:"Situações", app_config:"Configuração", recados:"Recados"};
-const AUD_CONFIG_LABELS = {pedidos_retirada:"Cliente retira", pedidos_op_impressa:"OP impressa", pedidos_data_venda:"Data da venda",
+const AUD_CONFIG_LABELS = {pedidos_retirada:"Cliente retira", pedidos_op_impressa:"OP impressa", pedidos_data_venda:"Data da venda", pedidos_valor_venda:"Valor da venda",
   pedidos_datas_conclusao:"Datas de conclusão das etapas", pedidos_equipamento_inf:"Máquina da Cor Inf.", pedidos_producao_inf:"Cronômetro Cor Inf.",
   pedidos_observacoes:"Observações do pedido", pedidos_regional:"Regional", pedidos_cancelados:"Pedidos cancelados", pedidos_cola:"Cola por pedido",
   materiais_inativos:"Matérias-primas inativas", materiais_ocultos:"Matérias-primas ocultas da tabela", pendencias_entrega:"Pendências de entrega", motivos_perda:"Motivos de perda",

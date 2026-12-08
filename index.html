@@ -1632,13 +1632,18 @@ function addDays(d,n){ const c=new Date(d); c.setDate(c.getDate()+n); return c; 
 function mondayOfCurrentWeek(){ const d=new Date(); const day=(d.getDay()+6)%7; return addDays(d,-day); }
 function weekdayFromDateStr(s){ if(!s) return ""; const [y,m,d]=s.split("-").map(Number); return DIAS_SEMANA[new Date(y,m-1,d).getDay()]; }
 function fmtDateBR(s){ if(!s) return "—"; const [y,m,d]=s.split("-"); return d+"/"+m+"/"+y; }
-function fmtNum(n){ return Number(n||0).toLocaleString("pt-BR",{minimumFractionDigits:2,maximumFractionDigits:2}); }
+/* Desempenho: toLocaleString() cria um formatador novo a cada chamada (lento em tabelas com
+   milhares de linhas). Os formatadores abaixo são criados uma vez e reaproveitados — mesma saída. */
+const __fmt2 = new Intl.NumberFormat("pt-BR",{minimumFractionDigits:2,maximumFractionDigits:2});
+const __fmt0 = new Intl.NumberFormat("pt-BR",{minimumFractionDigits:0,maximumFractionDigits:0});
+const __fmtBRL = new Intl.NumberFormat("pt-BR",{style:"currency",currency:"BRL"});
+function fmtNum(n){ return __fmt2.format(Number(n||0)); }
 /* Versões sem centavos, usadas SÓ nas caixas de indicador do topo das telas: lá o que
    importa é a ordem de grandeza, e os centavos só poluem a leitura. Tabelas, tooltips,
    exportações e qualquer lugar que precise fechar conta continuam com 2 casas. */
-function fmtNumCard(n){ return Number(n||0).toLocaleString("pt-BR",{minimumFractionDigits:0,maximumFractionDigits:0}); }
-function fmtBRLCard(n){ return "R$ "+Number(n||0).toLocaleString("pt-BR",{minimumFractionDigits:0,maximumFractionDigits:0}); }
-function fmtBRL(n){ return Number(n||0).toLocaleString("pt-BR",{style:"currency",currency:"BRL"}); }
+function fmtNumCard(n){ return __fmt0.format(Number(n||0)); }
+function fmtBRLCard(n){ return "R$ "+__fmt0.format(Number(n||0)); }
+function fmtBRL(n){ return __fmtBRL.format(Number(n||0)); }
 function fmtElapsed(ms){
   const totalSec = Math.max(0, Math.floor(ms/1000));
   const h = Math.floor(totalSec/3600), m = Math.floor((totalSec%3600)/60), s = totalSec%60;
@@ -3024,7 +3029,7 @@ function renderBaixaEstoqueScreen(){
   const periodoTxt = (f.dIni||f.dFim) ? ((f.dIni?fmtDateBR(f.dIni):"início")+" a "+(f.dFim?fmtDateBR(f.dFim):"hoje")) : "todo o período";
   const principal = R.porMotivo[0];
 
-  const rows = filtered.map(b=>{
+  const rows = pagLinhas(filtered, function(b){
     const m = STATE.materiais.find(x=>x.id===b.materialId);
     const valor = valorBaixaManual(b);
     const isDevolucao = b.quantidade<0;
@@ -3039,7 +3044,7 @@ function renderBaixaEstoqueScreen(){
       '<td style="font-family:\'IBM Plex Mono\',monospace;text-align:right;white-space:nowrap;font-weight:600;color:'+(isDevolucao?COLORS.green:COLORS.text)+'">'+fmtBRL(valor)+'</td>'+
       '<td class="no-print"><button class="icon-btn" title="Estornar baixa" onclick="confirmDeleteBaixaManual(\''+b.id+'\')">'+icon("trash",13)+'</button></td>'+
     '</tr>';
-  }).join("");
+  }, "baixaManual");
   const table = filtered.length===0 ? emptyStateHtml(temFiltro ? 'Nenhuma baixa encontrada com os filtros atuais.' : 'Nenhuma baixa lançada. Clique em "Nova Baixa" para registrar uma perda.') :
     '<table class="pcp-table"><thead><tr><th>Data</th><th>Material</th><th style="text-align:right">Quantidade</th><th>Motivo</th><th>Observação</th><th style="text-align:right">Valor</th><th class="no-print">Ações</th></tr></thead><tbody>'+rows+'</tbody>'+
     '<tfoot><tr class="baixa-total-row"><td colspan="5">Total — '+filtered.length+' lançamento(s)'+(R.qtdDevol?' · perdas '+fmtBRL(R.valorPerdas)+' − devoluções '+fmtBRL(R.valorDevol):'')+'</td>'+
@@ -5650,7 +5655,7 @@ async function importarPedidosPdf(files){
           if(!dados.itens.length && !dados.numero && !dados.cliente.nome) continue;
           dados.arquivo = file.name||"";
           /* Recorte (título até antes de "Parcelas") — anexado ao pedido quando ele for salvo. */
-          try{ dados.recorte = await gerarRecortePdf(doc, grupo); }catch(errRec){ console.warn("[Recorte]", errRec); dados.recorte = null; }
+          try{ dados.recorte = await gerarRecortePdf(doc, grupo, dados); }catch(errRec){ console.warn("[Recorte]", errRec); dados.recorte = null; }
           pedidos.push(dados); achou++;
         }
         if(!achou) falhas.push(file.name);
@@ -5768,6 +5773,8 @@ function impPalavraConhecida(w, vocab){
 function impJuntarQuebra(ant, prox, vocab, larguraMax){
   const L = (ant.str.match(/(\S+)$/)||["",""])[1], R = (prox.str.match(/^(\S+)/)||["",""])[1];
   if(!L || !R) return ant.str+" "+prox.str;
+  /* Número quebrado na vírgula/ponto decimal ("5," + "36 MT") volta a ficar junto. */
+  if(/\d[.,]$/.test(L) && /^\d/.test(R)) return ant.str+prox.str;
   if(!/[A-Za-z0-9À-ÿ]$/.test(L) || !/^[A-Za-z0-9À-ÿ]/.test(R)) return ant.str+" "+prox.str;
   /* Linha claramente mais curta que a coluna → a quebra foi num espaço. */
   const mediaChar = ant.str.length ? ant.w/ant.str.length : 0;
@@ -5853,13 +5860,17 @@ function parsePedidoBlingPdf(paginas){
     const un = toks.find(function(t){ return impNorm(t.str)==="UN."; }) || toks.find(function(t){ return impNorm(t.str)==="UN"; });
     const qtd = un && toks.find(function(t){ return /^QTD\.?$|^QUANTIDADE$/.test(impNorm(t.str)) && impMesmaLinha(t, un, 6); });
     if(!un || !qtd) return;
-    const cabec = toks.filter(function(t){ return Math.abs(t.y-un.y) <= 10 && /^(IMAGEM|CODIGO|PRODUTO|UN\.?$|LOCALIZACAO|QTD\.?$|VALOR|UNITARIO|TOTAL|DESCRICAO)/.test(impNorm(t.str)); });
+    const cabec = toks.filter(function(t){ return Math.abs(t.y-un.y) <= 14 && /^(IMAGEM|CODIGO|PRODUTO|UN\.?$|LOCALIZACAO|QTD\.?$|VALOR|UNITARIO|TOTAL|DESCRICAO)/.test(impNorm(t.str)); });
     const rotDesc = toks.find(function(t){ return /^(CODIGO E DESCRICAO|DESCRICAO|PRODUTO)/.test(impNorm(t.str)) && Math.abs(t.y-un.y) <= 10; });
     const rotCod = toks.find(function(t){ return impNorm(t.str)==="CODIGO" && Math.abs(t.y-un.y) <= 10; });
     const rotLoc = toks.find(function(t){ return /^LOCALIZACAO/.test(impNorm(t.str)) && impMesmaLinha(t, un, 6); });
     const descX = rotDesc ? rotDesc.x : un.x - 110;
     const colNum = un.x - 24; /* unidade e números podem começar um pouco antes do rótulo "Un." */
     const descFim = rotCod && rotCod.x > descX ? rotCod.x - 4 : colNum;
+    /* Início da coluna de descrição: logo depois do cabeçalho da coluna anterior (ex.: "Imagem").
+       Assim funciona tanto com o título alinhado à esquerda quanto centralizado. */
+    const antDesc = rotDesc ? cabec.filter(function(t){ return t.x + t.w < rotDesc.x - 2 && !/^(CODIGO|DESCRICAO|PRODUTO)/.test(impNorm(t.str)); }) : [];
+    const descIni = antDesc.length ? Math.max.apply(null, antDesc.map(function(t){ return t.x + t.w; })) + 2 : descX - 6;
     const topo = Math.min.apply(null, cabec.map(function(t){ return t.y; })) - 1;
     const fimRot = toks.filter(function(t){ return t.y < topo && /^(N[°º] DE ITENS|TOTAL DE PRODUTOS|TOTAL DO PEDIDO|FRETE|PARCELAS|OBSERVACOES)$/.test(impNorm(t.str)); });
     const fundo = fimRot.length ? Math.max.apply(null, fimRot.map(function(t){ return t.y; })) + 1 : -1;
@@ -5878,7 +5889,7 @@ function parsePedidoBlingPdf(paginas){
         localizacao: loc};
     }).filter(Boolean).sort(function(a,b){ return b.y-a.y; });
     if(!ancoras.length) return;
-    const linhasDesc = impLinhas(tab.filter(function(t){ return t.x >= descX - 6 && t.x < descFim; }));
+    const linhasDesc = impLinhas(tab.filter(function(t){ return t.x >= Math.min(descIni, descX - 6) && t.x < descFim; }));
     /* Distribui as linhas entre as âncoras: o bloco do item k é simétrico em torno da âncora. */
     const grupos = ancoras.map(function(){ return []; });
     let k = 0, topoK = null;
@@ -5899,8 +5910,11 @@ function parsePedidoBlingPdf(paginas){
         if(L.x > descX + 12 && !/\s/.test(L.str) && /^[A-Za-z0-9][A-Za-z0-9\-./]{2,}$/.test(L.str) && !codigo){ codigo = L.str; return; }
         if(hMax && L.h < hMax - 0.6) compl.push(L); else if(compl.length) compl.push(L); else nome.push(L);
       });
-      out.itens.push({descricao: impJuntarLinhas(nome, vocab), complemento: impJuntarLinhas(compl, vocab), codigo: codigo,
-        un:a.un, qtd:a.qtd, unitario:a.unitario, total:a.total, localizacao:a.localizacao});
+      const itemObj = {descricao: impJuntarLinhas(nome, vocab), complemento: impJuntarLinhas(compl, vocab), codigo: codigo,
+        un:a.un, qtd:a.qtd, unitario:a.unitario, total:a.total, localizacao:a.localizacao};
+      /* Posição das linhas da descrição na página — usada para destacar as medidas no recorte. */
+      Object.defineProperty(itemObj, "__linhas", {value:{pg:toks.__pg, linhas:nome.concat(compl)}, enumerable:false});
+      out.itens.push(itemObj);
     });
   });
 
@@ -6422,7 +6436,118 @@ function recorteBtnHtml(p){
 }
 
 /* Recorta as páginas de um pedido (grupo de páginas já lidas pelo importador). */
-async function gerarRecortePdf(doc, grupo){
+/* ---- Destaque das medidas no recorte ----
+   Cada medida completa ("21 UN X 7,58 MT") ganha um fundo colorido, alternando as cores, para
+   separar visualmente uma medida da outra — inclusive quando ela quebra de linha (as duas partes
+   ficam com a mesma cor). */
+const RECORTE_CORES_MEDIDA = ["#FFE14D","#8FD3FF","#9BE58A","#FFB0CF","#FFC27A"];
+const RE_MEDIDA_ITEM = /\d+\s*(?:UND|UN|PÇS|PÇ|PCS|PC)\s*X\s*\d+(?:\s*[.,]\s*\d+)?\s*(?:MTS|MT|M)/g;
+function medidasDoItem(linhas){
+  let txt = ""; const mapa = [];
+  linhas.forEach(function(L){
+    /* Entre linhas não entra separador: o Bling quebra no meio da palavra ("U" + "N X 4,46"). */
+    L.toks.slice().sort(function(a,b){ return a.x-b.x; }).forEach(function(t, ti){
+      if(ti>0){ txt += " "; mapa.push(null); }
+      for(let c=0;c<t.str.length;c++){ txt += t.str[c]; mapa.push({t:t, c:c}); }
+    });
+  });
+  const up = txt.toUpperCase();
+  const res = []; let m;
+  RE_MEDIDA_ITEM.lastIndex = 0;
+  while((m = RE_MEDIDA_ITEM.exec(up))){
+    const segs = []; let cur = null;
+    for(let i=m.index;i<m.index+m[0].length;i++){
+      const e = mapa[i]; if(!e) continue;
+      if(cur && cur.t===e.t && cur.c1===e.c) cur.c1 = e.c+1;
+      else { cur = {t:e.t, c0:e.c, c1:e.c+1}; segs.push(cur); }
+    }
+    res.push(segs);
+  }
+  return res;
+}
+/* Caixas (em px do canvas da página) de cada medida: [[x,y,w,h], ...] por medida, na ordem do texto. */
+function calcularCaixasMedidas(vp, itens){
+  const med = document.createElement("canvas").getContext("2d");
+  med.font = "100px Arial, Helvetica, sans-serif";
+  const larg = function(s){ return med.measureText(s).width; };
+  const out = [];
+  itens.forEach(function(it){
+    medidasDoItem(it.__linhas.linhas).forEach(function(segs){
+      const porLinha = {};
+      segs.forEach(function(sg){
+        const t = sg.t, tot = larg(t.str) || 1;
+        const xa = t.x + t.w * larg(t.str.slice(0, sg.c0)) / tot;
+        const xb = t.x + t.w * larg(t.str.slice(0, sg.c1)) / tot;
+        const k = Math.round(t.y*4);
+        const L = porLinha[k] || (porLinha[k] = {x0:xa, x1:xb, y:t.y, h:t.h||7});
+        L.x0 = Math.min(L.x0, xa); L.x1 = Math.max(L.x1, xb);
+      });
+      const caixas = Object.keys(porLinha).map(function(k){
+        const L = porLinha[k];
+        const p0 = vp.convertToViewportPoint(L.x0 - 0.7, L.y + L.h*0.86);
+        const p1 = vp.convertToViewportPoint(L.x1 + 0.7, L.y - L.h*0.17);
+        return [Math.min(p0[0],p1[0]), Math.min(p0[1],p1[1]), Math.abs(p1[0]-p0[0]), Math.abs(p1[1]-p0[1])];
+      }).sort(function(a,b){ return a[1]-b[1]; });
+      out.push(caixas);
+    });
+  });
+  return out;
+}
+/* Aplica o destaque escolhido na hora de ver/imprimir:
+   "cor"     → fundo colorido alternando 5 cores (precisa de impressão colorida);
+   "negrito" → uma medida em negrito, a seguinte normal (funciona em impressora preto e branco);
+   "nenhum"  → OP sem destaque. */
+const __recorteEstiloCache = {};
+function aplicarEstiloRecorte(chave, rec, estilo){
+  if(!rec || !rec.medidas || !rec.medidas.length || estilo==="nenhum") return Promise.resolve(rec);
+  const k = chave+"|"+estilo;
+  if(__recorteEstiloCache[k]) return Promise.resolve(__recorteEstiloCache[k]);
+  return new Promise(function(resolve){
+    const im = new Image();
+    im.onload = function(){
+      const cv = document.createElement("canvas"); cv.width = im.naturalWidth; cv.height = im.naturalHeight;
+      const ctx = cv.getContext("2d");
+      ctx.drawImage(im, 0, 0);
+      const caixaArred = function(x, y, w, h){
+        const r = Math.min(3, h/3);
+        ctx.beginPath();
+        ctx.moveTo(x+r,y); ctx.lineTo(x+w-r,y); ctx.quadraticCurveTo(x+w,y,x+w,y+r); ctx.lineTo(x+w,y+h-r); ctx.quadraticCurveTo(x+w,y+h,x+w-r,y+h);
+        ctx.lineTo(x+r,y+h); ctx.quadraticCurveTo(x,y+h,x,y+h-r); ctx.lineTo(x,y+r); ctx.quadraticCurveTo(x,y,x+r,y);
+        ctx.fill();
+      };
+      if(estilo==="cor"){
+        ctx.save(); ctx.globalCompositeOperation = "multiply";
+        rec.medidas.forEach(function(caixas, i){
+          ctx.fillStyle = RECORTE_CORES_MEDIDA[i % RECORTE_CORES_MEDIDA.length];
+          caixas.forEach(function(c){ caixaArred(c[0], c[1], c[2], c[3]); });
+        });
+        ctx.restore();
+      } else {
+        /* Negrito alternado: engrossa o traço das letras (desenha o trecho deslocado 1 px com "darken")
+           e põe um sublinhado fino — some a dúvida de onde termina uma medida e começa a outra. */
+        const base = document.createElement("canvas"); base.width = cv.width; base.height = cv.height;
+        base.getContext("2d").drawImage(cv, 0, 0);
+        rec.medidas.forEach(function(caixas, i){
+          if(i % 2 !== 0) return;
+          caixas.forEach(function(c){
+            const x = Math.max(0, Math.floor(c[0])), y = Math.max(0, Math.floor(c[1])), w = Math.ceil(c[2]), h = Math.ceil(c[3]);
+            ctx.save(); ctx.globalCompositeOperation = "darken";
+            [[1,0],[0,0.6],[1,0.6]].forEach(function(o){ ctx.drawImage(base, x, y, w, h, x+o[0], y+o[1], w, h); });
+            ctx.restore();
+            ctx.fillStyle = "#000";
+            ctx.fillRect(x + 1, y + h - Math.max(1.4, h*0.07), Math.max(0, w - 2), Math.max(1.4, h*0.07));
+          });
+        });
+      }
+      const r = {img: cv.toDataURL("image/jpeg", 0.88), w: cv.width, h: cv.height, medidas: rec.medidas};
+      __recorteEstiloCache[k] = r;
+      resolve(r);
+    };
+    im.onerror = function(){ resolve(rec); };
+    im.src = rec.img;
+  });
+}
+async function gerarRecortePdf(doc, grupo, dados){
   const partes = [];
   for(let i=0;i<grupo.length;i++){
     const toks = grupo[i];
@@ -6442,7 +6567,12 @@ async function gerarRecortePdf(doc, grupo){
     const ctx = cv.getContext("2d");
     ctx.fillStyle = "#fff"; ctx.fillRect(0,0,cv.width,cv.height);
     await pg.render({canvasContext:ctx, viewport:vp}).promise;
-    partes.push({cv:cv, y0:Math.floor(y0), y1:Math.ceil(y1)});
+    let caixasPg = [];
+    try{
+      const itensPg = ((dados && dados.itens) || []).filter(function(it){ return it.__linhas && it.__linhas.pg===toks.__pg; });
+      if(itensPg.length) caixasPg = calcularCaixasMedidas(vp, itensPg);
+    }catch(eDest){ console.warn("[Recorte] medidas", eDest); }
+    partes.push({cv:cv, y0:Math.floor(y0), y1:Math.ceil(y1), caixas:caixasPg});
     if(fim) break;
   }
   if(!partes.length) return null;
@@ -6453,10 +6583,22 @@ async function gerarRecortePdf(doc, grupo){
   const octx = out.getContext("2d");
   octx.fillStyle = "#fff"; octx.fillRect(0,0,w,h);
   let y = 0;
-  partes.forEach(function(p){ octx.drawImage(p.cv, 0, p.y0, p.cv.width, p.y1-p.y0, 0, y, p.cv.width, p.y1-p.y0); y += p.y1-p.y0; });
-  let img = out.toDataURL("image/jpeg", 0.82);
-  if(img.length > 900000) img = out.toDataURL("image/jpeg", 0.6);
-  return {img:img, w:w, h:h};
+  const medidas = [];
+  partes.forEach(function(p){
+    octx.drawImage(p.cv, 0, p.y0, p.cv.width, p.y1-p.y0, 0, y, p.cv.width, p.y1-p.y0);
+    const dy = y - p.y0;
+    (p.caixas||[]).forEach(function(caixas){
+      const cx = caixas.map(function(c){ return [c[0], c[1]+dy, c[2], c[3]]; }).filter(function(c){ return c[1] >= y && c[1] < y + (p.y1-p.y0); });
+      if(cx.length) medidas.push(cx);
+    });
+    y += p.y1-p.y0;
+  });
+  const ap = aparaCanvasBranco(out);
+  const dx = ap.__dx||0, dyA = ap.__dy||0;
+  let img = ap.toDataURL("image/jpeg", 0.85);
+  if(img.length > 900000) img = ap.toDataURL("image/jpeg", 0.65);
+  return {img:img, w:ap.width, h:ap.height,
+    medidas: medidas.map(function(cx){ return cx.map(function(c){ return [Math.round(c[0]-dx), Math.round(c[1]-dyA), Math.round(c[2]), Math.round(c[3])]; }); })};
 }
 
 async function carregarRecorte(id){
@@ -6468,7 +6610,7 @@ async function carregarRecorte(id){
 }
 async function salvarRecortePedido(id, rec, op, arquivo){
   if(!id || !rec || !rec.img) return false;
-  const reg = {img:rec.img, w:rec.w, h:rec.h, op:op||"", arquivo:arquivo||"", em:todayStr()};
+  const reg = {img:rec.img, w:rec.w, h:rec.h, medidas:rec.medidas||null, op:op||"", arquivo:arquivo||"", em:todayStr()};
   const ok = await configSet("pedido_recorte_"+id, reg);
   if(!ok) return false;
   const idx = Object.assign({}, (await configGet("pedidos_recorte")) || {});
@@ -6477,6 +6619,8 @@ async function salvarRecortePedido(id, rec, op, arquivo){
   if(ok2) STATE.pedidosRecorte = idx;
   STATE.__recorteCache = STATE.__recorteCache || {};
   STATE.__recorteCache[id] = reg;
+  Object.keys(__recorteEstiloCache).forEach(function(k){ if(k.indexOf(id+"|")===0) delete __recorteEstiloCache[k]; });
+  if(STATE.__recorteAparado) delete STATE.__recorteAparado[id];
   return ok2;
 }
 async function removerRecortePedido(id){
@@ -6512,17 +6656,28 @@ async function abrirRecortePedido(id){
   if(!box) return;
   if(!rec){ box.textContent = "Não foi possível carregar o recorte deste pedido."; return; }
   const info = STATE.pedidosRecorte[id] || {};
+  const vis = await aplicarEstiloRecorte(id, rec, recorteCfgImpressao().destaque);
   box.outerHTML =
-    '<div style="border:1px solid var(--steel-border);border-radius:8px;overflow:auto;max-height:62vh;background:#fff"><img src="'+rec.img+'" alt="Recorte do pedido" style="display:block;width:100%;height:auto"/></div>'+
-    '<div style="font-size:11.5px;color:'+COLORS.textMuted+';margin-top:6px">'+(info.arquivo?escapeHtml(info.arquivo)+' · ':'')+'anexado em '+fmtDateBR(info.em||"")+'</div>'+
+    '<div style="border:1px solid var(--steel-border);border-radius:8px;overflow:auto;max-height:62vh;background:#fff"><img id="recorte-img" src="'+vis.img+'" alt="Recorte do pedido" style="display:block;width:100%;height:auto"/></div>'+
+    '<div style="font-size:11.5px;color:'+COLORS.textMuted+';margin-top:6px">'+(info.arquivo?escapeHtml(info.arquivo)+' · ':'')+'anexado em '+fmtDateBR(info.em||"")+
+      (rec.medidas ? '' : ' · <span style="color:#C98A00">anexado antes do destaque por medida — use “Substituir PDF” para poder escolher colorido ou negrito</span>')+'</div>'+
     '<div class="modal-actions" style="justify-content:space-between;flex-wrap:wrap;gap:10px">'+
       '<div style="display:flex;gap:8px;flex-wrap:wrap">'+
         '<button type="button" class="btn btn-ghost" onclick="anexarPdfAoPedido(\''+id+'\')">'+icon("upload",14)+' Substituir PDF</button>'+
         '<button type="button" class="btn btn-ghost" style="color:'+COLORS.red+'" onclick="confirmarRemoverRecorte(\''+id+'\')">'+icon("trash",14)+' Remover</button>'+
       '</div>'+
       '<div style="display:flex;gap:8px"><button type="button" class="btn btn-ghost" onclick="closeModal()">Fechar</button>'+
-      '<button type="button" class="btn btn-primary" onclick="gerarPdfRecortes([\''+id+'\'])">'+icon("printer",14)+' Imprimir</button></div>'+
+      '<button type="button" class="btn btn-primary" onclick="imprimirRecorteUnico(\''+id+'\')">'+icon("printer",14)+' Imprimir</button></div>'+
+    '</div>'+
+    '<div id="rec-print-opts" style="display:none;margin-top:12px;padding:12px 14px;border:1px solid var(--steel-border);border-radius:8px;background:'+COLORS.bg+'">'+
+      opcoesImpressaoRecorteHtml(recorteCfgImpressao(), "lerOpcoesImpressaoRecorte(); atualizarContagemRecortes(); atualizarPreviewRecorte('"+id+"')", false)+
+      '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px"><button type="button" class="btn btn-primary" onclick="confirmarImpressaoRecorteUnico(\''+id+'\')">'+icon("printer",14)+' Gerar PDF ocupando a folha toda</button></div>'+
     '</div>';
+}
+async function atualizarPreviewRecorte(id){
+  const rec = await carregarRecorte(id); if(!rec) return;
+  const vis = await aplicarEstiloRecorte(id, rec, recorteCfgImpressao().destaque);
+  const im = document.getElementById("recorte-img"); if(im) im.src = vis.img;
 }
 async function confirmarRemoverRecorte(id){
   const p = STATE.pedidos.find(function(x){ return x.id===id; });
@@ -6559,7 +6714,7 @@ async function lerPedidosComRecorte(files){
         const dados = parsePedidoBlingPdf(grupo);
         dados.arquivo = file.name||"";
         let rec = null;
-        try{ rec = await gerarRecortePdf(doc, grupo); }catch(e){ console.warn("[Recorte]", e); }
+        try{ rec = await gerarRecortePdf(doc, grupo, dados); }catch(e){ console.warn("[Recorte]", e); }
         out.push({dados:dados, recorte:rec});
       }
     }catch(e){ console.error("[Recorte]", file.name, e); }
@@ -6601,53 +6756,309 @@ async function processarAnexoPdf(id, files){
   abrirRecortePedido(id);
 }
 
-/* ---- Impressão: vários recortes por folha A4 ---- */
-const RECORTE_PDF = {margem:8, gap:5, largura:194, alturaPag:297};
-function estimarFolhasRecortes(ids){
-  let folhas = ids.length ? 1 : 0, y = RECORTE_PDF.margem;
-  ids.forEach(function(id){
-    const i = STATE.pedidosRecorte[id] || {};
-    let h = i.w ? RECORTE_PDF.largura * (i.h/i.w) : 130;
-    h = Math.min(h, RECORTE_PDF.alturaPag - 2*RECORTE_PDF.margem);
-    if(y + h > RECORTE_PDF.alturaPag - RECORTE_PDF.margem && y > RECORTE_PDF.margem){ folhas++; y = RECORTE_PDF.margem; }
-    y += h + RECORTE_PDF.gap;
-  });
-  return folhas;
+/* ---- Impressão da OP (recorte) ----
+   Opções: Retrato ou Paisagem; "1 por folha" (o recorte é ampliado para ocupar toda a folha)
+   ou "Vários por folha" (ocupa toda a largura e empilha, economizando papel). As bordas brancas
+   do recorte são aparadas antes, para o conteúdo ocupar a área útil. A última escolha fica
+   guardada no navegador. */
+/* cab = faixa de cima (logo + CÓPIA NÃO CONTROLADA), rod = faixa de baixo (mensagem do dia), em mm. */
+const RECORTE_PDF = {margem:6, gap:4, cab:11, rod:7};
+/* Mensagem do dia para a produção — sai no rodapé de cada OP impressa. Muda todo dia (pela
+   data), é a mesma o dia inteiro e só repete depois de passar pela lista toda. */
+const MENSAGENS_PRODUCAO = [
+  "Segurança em primeiro lugar: nenhuma telha vale um dedo.",
+  "Medir duas vezes, cortar uma. Hoje e sempre.",
+  "Qualidade não é inspecionada no fim, é feita em cada metro.",
+  "Um time que se ajuda termina o dia mais leve.",
+  "Cada telha que sai daqui protege a casa de alguém.",
+  "Atenção no detalhe hoje evita retrabalho amanhã.",
+  "EPI completo: o melhor equipamento é você voltar inteiro pra casa.",
+  "Máquina limpa, produção tranquila.",
+  "Confira a cor e a medida antes de começar. Depois, é só capricho.",
+  "Feito com cuidado, entregue com orgulho.",
+  "Pequenas melhorias todos os dias viram grandes resultados.",
+  "Dúvida na OP? Pergunte antes. Perguntar é sinal de profissional.",
+  "Organização no posto de trabalho é metade do serviço pronto.",
+  "Respeite o ritmo da máquina e ela respeita o seu.",
+  "O cliente não vê a fábrica, vê o nosso trabalho. Que seja o melhor.",
+  "Bom dia, equipe! Vamos fazer hoje o melhor turno da semana.",
+  "Material bem armazenado é dinheiro bem guardado.",
+  "Quem cuida da bobina cuida do resultado.",
+  "Trabalho em equipe: ninguém é tão bom quanto todos nós juntos.",
+  "Comunicação clara evita erro caro.",
+  "Fez certo da primeira vez? Esse é o padrão Eleve.",
+  "Postura correta ao levantar peso: as costas agradecem.",
+  "Cada metro perfilado conta. Cada um de vocês também.",
+  "Antes de ligar a máquina, olhe em volta. Segurança é hábito.",
+  "Sobra de material é oportunidade de melhorar o corte.",
+  "Excelência é fazer o comum de um jeito extraordinário.",
+  "Hoje é dia de bater a meta com segurança e qualidade.",
+  "Um bom acabamento fala por toda a empresa.",
+  "A pressa é inimiga da perfeição. O capricho é amigo do cliente.",
+  "Viu algo errado? Avise. Corrigir cedo custa menos.",
+  "Somos a última conferência antes do cliente. Capriche.",
+  "Disciplina hoje, tranquilidade amanhã.",
+  "A gente não faz só telhas, faz telhados que duram anos.",
+  "Respeito ao colega é a base de um turno bem feito.",
+  "Ferramenta no lugar certo economiza tempo de todo mundo.",
+  "Proteja as mãos: luva sempre na manipulação das chapas.",
+  "Cada pedido tem uma família esperando. Faça como se fosse pra sua.",
+  "Constância vence talento quando o talento não é constante.",
+  "Produção boa é produção segura, limpa e no prazo.",
+  "Um elogio sincero ao colega também faz parte do trabalho.",
+  "Quem confere a medida na entrada não perde chapa na saída.",
+  "O melhor resultado nasce do cuidado em cada etapa.",
+  "Hoje, faça melhor do que ontem. Amanhã, melhor do que hoje.",
+  "Ambiente organizado é ambiente seguro.",
+  "Hidrate-se e faça pausas: cabeça descansada erra menos.",
+  "Qualidade é quando ninguém precisa voltar para consertar.",
+  "Um time unido transforma desafio em conquista.",
+  "Ninguém se machuca por cuidado demais.",
+  "Siga a OP, confira a etiqueta, entregue com confiança.",
+  "Cada detalhe bem feito é uma reclamação a menos.",
+  "Trabalhar bem é também saber ensinar quem está chegando.",
+  "Bobina, cor, medida e quantidade: os quatro pontos da conferência.",
+  "Energia boa contagia. Comece o turno com um bom dia.",
+  "Fazer certo dá o mesmo trabalho que fazer errado e muito menos retrabalho.",
+  "Prazo cumprido é promessa cumprida.",
+  "A segurança de um é responsabilidade de todos.",
+  "Excelência não é um ato, é um hábito construído todo dia.",
+  "Antes de empilhar, proteja. Telha riscada não volta a ser nova.",
+  "Nosso orgulho está em cada metro entregue sem defeito.",
+  "Observe, pergunte, melhore. É assim que a fábrica cresce.",
+  "Quem trabalha com atenção trabalha com tranquilidade.",
+  "Hoje é um ótimo dia para zerar o desperdício.",
+  "Pare, pense, produza: três passos para um turno sem erros.",
+  "Cuidar da máquina é cuidar do nosso trabalho de amanhã.",
+  "O cliente confia na Eleve porque confia em vocês.",
+  "Um sorriso no turno também melhora a produção.",
+  "Sem atalhos na segurança. Nunca.",
+  "Conferiu a cor da bobina? Então pode seguir com confiança.",
+  "Juntos produzimos mais, melhor e com mais segurança.",
+  "Paciência no ajuste, velocidade na produção.",
+  "Cada OP concluída é uma vitória do time.",
+  "Seja a pessoa que você gostaria de ter ao lado no turno.",
+  "Um bom trabalho não precisa de explicação, precisa de capricho.",
+  "Atenção às mãos e aos pés perto da perfiladeira.",
+  "Produzir com qualidade é a nossa melhor propaganda.",
+  "Se não está seguro, não está pronto para começar.",
+  "Organização no fim do turno é presente para o turno seguinte.",
+  "Grandes resultados vêm de equipes que não desistem.",
+  "Melhorar 1% por dia muda tudo em um ano.",
+  "A conferência final é rápida; o retrabalho, não.",
+  "Faça hoje o trabalho que você teria orgulho de mostrar.",
+  "Foco, segurança e capricho: a receita de um dia produtivo.",
+  "Problema identificado é problema meio resolvido.",
+  "Nossa força está na soma do trabalho de cada um.",
+  "Corte limpo, medida certa, cliente satisfeito.",
+  "Valorize quem está do seu lado: ninguém produz sozinho.",
+  "Chão limpo e corredor livre evitam acidentes.",
+  "Comprometimento é fazer o melhor mesmo quando ninguém está olhando.",
+  "Terminar bem o dia começa com um bom planejamento da manhã.",
+  "Obrigado pelo seu trabalho. É ele que faz a Eleve crescer."
+];
+function mensagemDoDia(data){
+  const d = data ? new Date(data) : new Date();
+  const dias = Math.floor(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86400000);
+  /* Passo 37 (primo com o tamanho da lista): dias seguidos não pegam mensagens vizinhas da lista. */
+  const n = MENSAGENS_PRODUCAO.length;
+  return MENSAGENS_PRODUCAO[((dias * 37) % n + n) % n];
 }
-async function gerarPdfRecortes(ids){
+
+function recorteCfgImpressao(){
+  let c = null;
+  try{ c = JSON.parse(window.localStorage.getItem("recorte_impressao_cfg")||"null"); }catch(e){}
+  c = c || {};
+  return {orient: c.orient==="paisagem" ? "paisagem" : "retrato", modo: c.modo==="inteira" ? "inteira" : "varios",
+    destaque: (c.destaque==="negrito" || c.destaque==="nenhum") ? c.destaque : "cor"};
+}
+function salvarRecorteCfgImpressao(c){ try{ window.localStorage.setItem("recorte_impressao_cfg", JSON.stringify(c)); }catch(e){} }
+function recortePagina(orient){ return orient==="paisagem" ? {W:297, H:210} : {W:210, H:297}; }
+/* Recorta as margens brancas de um canvas (com uma folga pequena). */
+function aparaCanvasBranco(cv){
+  try{
+    const ctx = cv.getContext("2d"), w = cv.width, h = cv.height;
+    const d = ctx.getImageData(0,0,w,h).data;
+    let x0 = w, x1 = -1, y0 = h, y1 = -1;
+    for(let y=0;y<h;y+=1){
+      const lin = y*w*4;
+      for(let x=0;x<w;x+=1){
+        const i = lin + x*4;
+        if(d[i] < 225 || d[i+1] < 225 || d[i+2] < 225){
+          if(x<x0) x0=x; if(x>x1) x1=x; if(y<y0) y0=y; if(y>y1) y1=y;
+        }
+      }
+    }
+    if(x1<0) return cv;
+    const pad = 10;
+    x0 = Math.max(0, x0-pad); y0 = Math.max(0, y0-pad); x1 = Math.min(w-1, x1+pad); y1 = Math.min(h-1, y1+pad);
+    if(x0===0 && y0===0 && x1===w-1 && y1===h-1) return cv;
+    const out = document.createElement("canvas");
+    out.width = x1-x0+1; out.height = y1-y0+1;
+    const o = out.getContext("2d"); o.fillStyle = "#fff"; o.fillRect(0,0,out.width,out.height);
+    o.drawImage(cv, x0, y0, out.width, out.height, 0, 0, out.width, out.height);
+    out.__dx = x0; out.__dy = y0;
+    return out;
+  }catch(e){ return cv; }
+}
+/* Recortes guardados antes desta versão ainda têm borda branca: apara na hora de imprimir. */
+function recorteAparado(id, rec){
+  if(rec && rec.medidas) return Promise.resolve(rec);
+  STATE.__recorteAparado = STATE.__recorteAparado || {};
+  if(STATE.__recorteAparado[id]) return Promise.resolve(STATE.__recorteAparado[id]);
+  return new Promise(function(resolve){
+    const im = new Image();
+    im.onload = function(){
+      const cv = document.createElement("canvas"); cv.width = im.naturalWidth; cv.height = im.naturalHeight;
+      cv.getContext("2d").drawImage(im, 0, 0);
+      const ap = aparaCanvasBranco(cv);
+      const r = ap===cv ? rec : {img:ap.toDataURL("image/jpeg", 0.85), w:ap.width, h:ap.height};
+      STATE.__recorteAparado[id] = r; resolve(r);
+    };
+    im.onerror = function(){ resolve(rec); };
+    im.src = rec.img;
+  });
+}
+/* Posições (mm) de cada recorte nas folhas, para a orientação/modo escolhidos. */
+function layoutRecortes(dims, cfg){
+  const M = RECORTE_PDF, pag = recortePagina(cfg.orient);
+  const aw = pag.W - 2*M.margem, ah = pag.H - 2*M.margem, extra = M.cab + M.rod;
+  const pos = []; let folha = 0, y = M.margem;
+  dims.forEach(function(d, i){
+    const r = d.h / d.w;
+    /* Imagem ocupa toda a largura; se o bloco não couber na altura, reduz mantendo a proporção. */
+    let w = aw, h = aw*r;
+    if(h + extra > ah){ h = ah - extra; w = h/r; }
+    const total = h + extra;
+    if(cfg.modo==="inteira"){
+      if(i>0) folha++;
+      pos.push({folha:folha, x:(pag.W-w)/2, y:M.margem + (ah-total)/2, w:w, h:h, total:total, corte:false});
+    } else {
+      let corte = false;
+      if(i>0){
+        if(y + total > pag.H - M.margem + 0.01){ folha++; y = M.margem; }
+        else corte = true;
+      }
+      pos.push({folha:folha, x:(pag.W-w)/2, y:y, w:w, h:h, total:total, corte:corte});
+      y += total + M.gap;
+    }
+  });
+  return {pos:pos, folhas: dims.length ? folha+1 : 0, pag:pag};
+}
+/* Faixa de cima (logo + carimbo) e de baixo (mensagem do dia) de cada OP impressa. */
+function desenharMolduraOp(doc, p, agora, mensagem, semanaTxt){
+  const M = RECORTE_PDF;
+  const x = p.x, y = p.y, w = p.w;
+  /* Logo ELEVE */
+  const logoH = 7, logoW = logoH * (480/111);
+  try{ doc.addImage("data:image/png;base64,"+LOGO_LIGHT_BG_B64, "PNG", x, y + 1.5, logoW, logoH); }catch(e){}
+  /* Carimbo CÓPIA NÃO CONTROLADA */
+  const txt = semanaTxt || "";
+  doc.setFont("helvetica","bold"); doc.setFontSize(11);
+  const tw = doc.getTextWidth(txt);
+  const bw = tw + 6, bh = 6.6, bx = x + w - bw, by = y + 0.7;
+  doc.setDrawColor(16,94,168); doc.setLineWidth(0.5);
+  doc.rect(bx, by, bw, bh);
+  doc.setTextColor(16,94,168);
+  doc.text(txt, bx + 3, by + 4.8);
+  /* Data/hora da impressão (identifica a cópia) */
+  doc.setFont("helvetica","normal"); doc.setFontSize(6.5); doc.setTextColor(110);
+  doc.text("Impresso em "+agora, x + w, by + bh + 2.3, {align:"right"});
+  /* Linha separando a faixa da OP */
+  doc.setDrawColor(200); doc.setLineWidth(0.2);
+  doc.line(x, y + M.cab - 0.8, x + w, y + M.cab - 0.8);
+  /* Rodapé: mensagem do dia */
+  const yr = y + M.cab + p.h;
+  doc.setFont("helvetica","bolditalic"); doc.setFontSize(9); doc.setTextColor(16,94,168);
+  const linhas = doc.splitTextToSize(mensagem, w - 4);
+  doc.text(linhas[0] + (linhas.length>1 ? "…" : ""), x + w/2, yr + 5.2, {align:"center"});
+  doc.setTextColor(0); doc.setFont("helvetica","normal");
+}
+function estimarFolhasRecortes(ids, cfg){
+  cfg = cfg || recorteCfgImpressao();
+  const dims = ids.map(function(id){ const i = STATE.pedidosRecorte[id] || {}; return {w:i.w||1190, h:i.h||650}; });
+  return layoutRecortes(dims, cfg).folhas;
+}
+function opcoesImpressaoRecorteHtml(cfg, onchange, mostrarModo){
+  const radio = function(nome, valor, atual, rotulo, dica){
+    return '<label style="display:flex;align-items:center;gap:7px;padding:7px 12px;border:1px solid '+(valor===atual?COLORS.brand:'var(--steel-border)')+';border-radius:8px;cursor:pointer;font-size:12.5px;background:'+(valor===atual?COLORS.brand+'12':'transparent')+'">'+
+      '<input type="radio" name="'+nome+'" value="'+valor+'" '+(valor===atual?'checked':'')+' onchange="'+onchange+'" style="accent-color:'+COLORS.brand+'"/>'+
+      '<span><strong>'+rotulo+'</strong>'+(dica?'<span style="display:block;font-size:11px;color:'+COLORS.textMuted+'">'+dica+'</span>':'')+'</span></label>';
+  };
+  return '<div style="display:flex;gap:18px;flex-wrap:wrap;margin:10px 0 4px">'+
+    '<div><div class="field-label" style="margin-bottom:6px">Orientação</div><div style="display:flex;gap:8px">'+
+      radio("rec-orient","retrato",cfg.orient,"Retrato","")+radio("rec-orient","paisagem",cfg.orient,"Paisagem","")+'</div></div>'+
+    (mostrarModo ? '<div><div class="field-label" style="margin-bottom:6px">Por folha</div><div style="display:flex;gap:8px">'+
+      radio("rec-modo","varios",cfg.modo,"Vários por folha","ocupa toda a largura · economiza papel")+
+      radio("rec-modo","inteira",cfg.modo,"1 por folha","ampliado para ocupar a folha toda")+'</div></div>' : '')+
+    '<div><div class="field-label" style="margin-bottom:6px">Destaque das medidas</div><div style="display:flex;gap:8px;flex-wrap:wrap">'+
+      radio("rec-destaque","cor",cfg.destaque,"Colorido","impressora colorida")+
+      radio("rec-destaque","negrito",cfg.destaque,"Negrito alternado","preto e branco")+
+      radio("rec-destaque","nenhum",cfg.destaque,"Sem destaque","")+'</div></div>'+
+  '</div>';
+}
+function lerOpcoesImpressaoRecorte(){
+  const o = document.querySelector('input[name="rec-orient"]:checked');
+  const m = document.querySelector('input[name="rec-modo"]:checked');
+  const dq = document.querySelector('input[name="rec-destaque"]:checked');
+  const atual = recorteCfgImpressao();
+  const c = {orient: o ? o.value : atual.orient, modo: m ? m.value : atual.modo, destaque: dq ? dq.value : atual.destaque};
+  salvarRecorteCfgImpressao(c);
+  return c;
+}
+/* Imprimir a OP de um pedido (botão do visualizador): escolhe só a orientação; ocupa a folha toda. */
+function imprimirRecorteUnico(id){
+  const box = document.getElementById("rec-print-opts");
+  if(box){ box.style.display = box.style.display==="none" ? "block" : "none"; return; }
+}
+function confirmarImpressaoRecorteUnico(id){
+  const c = lerOpcoesImpressaoRecorte();
+  gerarPdfRecortes([id], {orient:c.orient, modo:"inteira", destaque:c.destaque});
+}
+async function gerarPdfRecortes(ids, cfg){
   if(!window.jspdf || !window.jspdf.jsPDF){ showToast("error","Biblioteca de PDF não carregou — verifique sua conexão e tente novamente."); return; }
   if(!ids || !ids.length){ showToast("info","Nenhum pedido com PDF para imprimir."); return; }
+  cfg = cfg || recorteCfgImpressao();
   showToast("info","Montando o PDF com "+ids.length+" pedido"+(ids.length===1?"":"s")+"…");
   const recs = [];
-  for(const id of ids){ const r = await carregarRecorte(id); if(r) recs.push(r); }
+  const semanas = [];
+  for(const id of ids){
+    const r = await carregarRecorte(id);
+    if(!r) continue;
+    recs.push(await aplicarEstiloRecorte(id, await recorteAparado(id, r), cfg.destaque));
+    const ped = STATE.pedidos.find(function(x){ return x.id===id; });
+    const ds = (ped && ped.dataProg) || todayStr();
+    semanas.push("SEMANA "+pad2(isoWeekNumber(ds)));
+  }
   if(!recs.length){ showToast("error","Não foi possível carregar os recortes."); return; }
-  const M = RECORTE_PDF;
-  const doc = new window.jspdf.jsPDF({orientation:"portrait", unit:"mm", format:"a4"});
-  let y = M.margem, folhas = 1;
+  const L = layoutRecortes(recs.map(function(r){ return {w:r.w, h:r.h}; }), cfg);
+  const doc = new window.jspdf.jsPDF({orientation: cfg.orient==="paisagem" ? "landscape" : "portrait", unit:"mm", format:"a4"});
+  let folhaAtual = 0;
+  const dAgora = new Date();
+  const agora = fmtDateBR(todayStr())+" "+pad2(dAgora.getHours())+":"+pad2(dAgora.getMinutes());
+  const mensagem = mensagemDoDia(dAgora);
   recs.forEach(function(r, i){
-    let w = M.largura, h = w * (r.h/r.w);
-    const maxH = M.alturaPag - 2*M.margem;
-    if(h > maxH){ h = maxH; w = h * (r.w/r.h); }
-    if(y + h > M.alturaPag - M.margem && y > M.margem){
-      doc.addPage(); folhas++; y = M.margem;
-    } else if(i>0){
+    const p = L.pos[i];
+    while(folhaAtual < p.folha){ doc.addPage("a4", cfg.orient==="paisagem" ? "landscape" : "portrait"); folhaAtual++; }
+    if(p.corte){
       /* Linha de corte tracejada entre um pedido e outro na mesma folha. */
       doc.setDrawColor(170); doc.setLineWidth(0.2);
       if(doc.setLineDashPattern) doc.setLineDashPattern([2,2],0);
-      doc.line(M.margem, y - M.gap/2, 210 - M.margem, y - M.gap/2);
+      doc.line(RECORTE_PDF.margem, p.y - RECORTE_PDF.gap/2, L.pag.W - RECORTE_PDF.margem, p.y - RECORTE_PDF.gap/2);
       if(doc.setLineDashPattern) doc.setLineDashPattern([],0);
     }
-    doc.addImage(r.img, "JPEG", (210 - w)/2, y, w, h);
-    y += h + M.gap;
+    desenharMolduraOp(doc, p, agora, mensagem, semanas[i]);
+    doc.addImage(r.img, "JPEG", p.x, p.y + RECORTE_PDF.cab, p.w, p.h);
   });
   try{ doc.setProperties({title:"Pedidos para produção"}); }catch(e){}
   const url = URL.createObjectURL(doc.output("blob"));
   const nome = "pedidos-"+todayStr()+".pdf";
+  const folhas = L.folhas;
   document.getElementById("modal-root").innerHTML =
     '<div class="modal-overlay" onmousedown="if(event.target===this) closeModal()"><div class="modal-card" style="max-width:1000px;width:96vw">'+
-      '<div class="modal-header"><h3>'+recs.length+' pedido'+(recs.length===1?'':'s')+' em '+folhas+' folha'+(folhas===1?'':'s')+'</h3><button type="button" class="icon-btn" onclick="closeModal()">'+icon("x",16)+'</button></div>'+
-      '<iframe src="'+url+'#view=FitH" title="Pré-visualização do PDF" style="width:100%;height:68vh;border:1px solid var(--steel-border);border-radius:8px;background:#fff"></iframe>'+
-      '<p style="font-size:11.5px;color:'+COLORS.textMuted+';margin:8px 0 0">Imprima pelo visualizador acima. Se a pré-visualização não aparecer (alguns celulares), use os botões abaixo.</p>'+
+      '<div class="modal-header"><h3>'+recs.length+' pedido'+(recs.length===1?'':'s')+' em '+folhas+' folha'+(folhas===1?'':'s')+' · '+(cfg.orient==="paisagem"?"paisagem":"retrato")+'</h3><button type="button" class="icon-btn" onclick="closeModal()">'+icon("x",16)+'</button></div>'+
+      '<iframe src="'+url+'#view=Fit" title="Pré-visualização do PDF" style="width:100%;height:68vh;border:1px solid var(--steel-border);border-radius:8px;background:#fff"></iframe>'+
+      '<p style="font-size:11.5px;color:'+COLORS.textMuted+';margin:8px 0 0">Na janela de impressão, deixe a escala em <strong>“Tamanho real” / 100%</strong> (ou “Ajustar à página”) e a orientação igual à escolhida. Se a pré-visualização não aparecer (alguns celulares), use os botões abaixo.</p>'+
       '<div class="modal-actions" style="justify-content:space-between;flex-wrap:wrap;gap:10px">'+
         '<button type="button" class="btn btn-ghost" onclick="closeModal()">Fechar</button>'+
         '<div style="display:flex;gap:10px;flex-wrap:wrap">'+
@@ -6683,16 +7094,20 @@ function abrirImpressaoRecortesStage(stage){
           '<input type="checkbox" id="rec-sel-todos" checked onchange="document.querySelectorAll(\'.rec-sel:not(:disabled)\').forEach(function(c){ c.checked = this.checked; }.bind(this)); atualizarContagemRecortes()" style="width:15px;height:15px;accent-color:'+COLORS.brand+'"/> Todos</label>'+
         linhas+
       '</div>'+
+      '<div id="rec-opcoes">'+opcoesImpressaoRecorteHtml(recorteCfgImpressao(), "lerOpcoesImpressaoRecorte(); atualizarContagemRecortes()", true)+'</div>'+
       '<div class="modal-actions" style="align-items:center"><span id="rec-sel-contagem" style="margin-right:auto;font-size:12.5px;color:'+COLORS.textMuted+'"></span>'+
         '<button type="button" class="btn btn-ghost" onclick="closeModal()">Cancelar</button>'+
-        '<button type="button" class="btn btn-primary" id="rec-sel-gerar" onclick="gerarPdfRecortes(Array.from(document.querySelectorAll(\'.rec-sel:checked\')).map(function(c){ return c.value; }))">'+icon("printer",14)+' Gerar PDF</button></div>'+
+        '<button type="button" class="btn btn-primary" id="rec-sel-gerar" onclick="gerarPdfRecortes(Array.from(document.querySelectorAll(\'.rec-sel:checked\')).map(function(c){ return c.value; }), lerOpcoesImpressaoRecorte())">'+icon("printer",14)+' Gerar PDF</button></div>'+
     '</div></div>';
   atualizarContagemRecortes();
 }
 function atualizarContagemRecortes(){
   const ids = Array.from(document.querySelectorAll(".rec-sel:checked")).map(function(c){ return c.value; });
   const el = document.getElementById("rec-sel-contagem");
-  if(el) el.textContent = ids.length ? ids.length+" pedido"+(ids.length===1?"":"s")+" → "+estimarFolhasRecortes(ids)+" folha"+(estimarFolhasRecortes(ids)===1?"":"s") : "Nenhum selecionado";
+  const cfg = recorteCfgImpressao(), nf = estimarFolhasRecortes(ids, cfg);
+  if(el) el.textContent = ids.length ? ids.length+" pedido"+(ids.length===1?"":"s")+" → ≈ "+nf+" folha"+(nf===1?"":"s")+" ("+cfg.orient+")" : "Nenhum selecionado";
+  /* Realça a opção marcada. */
+  document.querySelectorAll('#rec-opcoes input[type=radio], #rec-print-opts input[type=radio]').forEach(function(r){ const l = r.closest("label"); if(l){ l.style.borderColor = r.checked ? COLORS.brand : "var(--steel-border)"; l.style.background = r.checked ? COLORS.brand+"12" : "transparent"; } });
   const btn = document.getElementById("rec-sel-gerar"); if(btn) btn.disabled = !ids.length;
 }
 /* Importar PDF: anexa o recorte a pedidos que já estavam lançados (OP igual) e ainda não têm PDF. */
@@ -7070,9 +7485,49 @@ function headerRowHtml(visibleCols, showTimer, sortableHeaders, colCtx){
   }).join("");
   return '<tr>'+ths+(showTimer?'<th class="no-print" style="width:150px">Produção</th>':'')+'<th class="no-print" style="width:84px">Ações</th></tr>';
 }
+/* ============================== TABELAS LONGAS EM PARTES ==============================
+   Desempenho: telas como Lançamentos, Pedidos Entregues e Baixas desenhavam TODAS as linhas
+   (milhares de pedidos → dezenas de MB de HTML), o que deixava a troca de tela lenta. Agora a
+   tabela mostra as primeiras PAG_LINHAS linhas e um botão "Mostrar mais" no fim. Totais,
+   indicadores, filtros, ordenação e os PDFs continuam usando a lista completa. Ao imprimir
+   pelo navegador (Ctrl+P / "Gerar PDF" via impressão), todas as linhas são incluídas antes. */
+const PAG_LINHAS = 250, PAG_PASSO = 500;
+let __pagSeq = 0;
+window.__pagTabelas = window.__pagTabelas || {};
+function pagLinhas(itens, gerarLinha, chave){
+  STATE.__pagLimite = STATE.__pagLimite || {};
+  const key = STATE.screen+":"+(chave || ("t"+(++__pagSeq)));
+  const lim = STATE.__pagLimite[key] || PAG_LINHAS;
+  if(itens.length <= lim + 50){ delete window.__pagTabelas[key]; return itens.map(function(x){ return gerarLinha(x); }).join(""); }
+  window.__pagTabelas[key] = {itens:itens, gerarLinha:gerarLinha, mostrados:lim};
+  return itens.slice(0, lim).map(function(x){ return gerarLinha(x); }).join("") + pagMaisRowHtml(key);
+}
+function pagMaisRowHtml(key){
+  const t = window.__pagTabelas[key]; if(!t) return "";
+  const resto = t.itens.length - t.mostrados;
+  return '<tr class="pag-mais no-print" data-pag="'+escapeAttr(key)+'"><td colspan="99" style="text-align:center;padding:12px;background:var(--panel-alt)">'+
+    '<span style="font-size:12.5px;color:'+COLORS.textMuted+';margin-right:12px">Mostrando '+t.mostrados+' de '+t.itens.length+'</span>'+
+    '<button type="button" class="btn btn-ghost" style="padding:5px 12px;font-size:12.5px" onclick="pagMostrarMais(\''+escapeAttr(key)+'\')">Mostrar mais '+Math.min(PAG_PASSO, resto)+'</button> '+
+    '<button type="button" class="btn btn-ghost" style="padding:5px 12px;font-size:12.5px" onclick="pagMostrarMais(\''+escapeAttr(key)+'\', true)">Mostrar todos</button></td></tr>';
+}
+function pagMostrarMais(key, todos){
+  const t = window.__pagTabelas[key]; if(!t) return;
+  const tr = Array.from(document.querySelectorAll("tr.pag-mais")).find(function(x){ return x.getAttribute("data-pag")===key; });
+  if(!tr) return;
+  const fim = todos ? t.itens.length : Math.min(t.itens.length, t.mostrados + PAG_PASSO);
+  tr.insertAdjacentHTML("beforebegin", t.itens.slice(t.mostrados, fim).map(function(x){ return t.gerarLinha(x); }).join(""));
+  t.mostrados = fim;
+  STATE.__pagLimite = STATE.__pagLimite || {};
+  STATE.__pagLimite[key] = fim;
+  if(fim >= t.itens.length){ tr.remove(); delete window.__pagTabelas[key]; }
+  else tr.outerHTML = pagMaisRowHtml(key);
+}
+window.addEventListener("beforeprint", function(){
+  Object.keys(window.__pagTabelas||{}).forEach(function(k){ try{ pagMostrarMais(k, true); }catch(e){} });
+});
 function pedidoTableHtml(pedidos, draggable, editableSituacao, showTimer, sortableHeaders, visibleCols, hideWeekday, editableMotorista, extraActionHtml, fixedStatusLabel, permitirExcluir, rowOpts){
   if(pedidos.length===0) return emptyStateHtml(draggable ? "Nenhum pedido programado. Arraste um pedido para cá." : undefined);
-  const rows = pedidos.map(p=>pedidoRowHtml(p, draggable, editableSituacao, showTimer, visibleCols, hideWeekday, editableMotorista, extraActionHtml, fixedStatusLabel, permitirExcluir, rowOpts)).join("");
+  const rows = pagLinhas(pedidos, function(p){ return pedidoRowHtml(p, draggable, editableSituacao, showTimer, visibleCols, hideWeekday, editableMotorista, extraActionHtml, fixedStatusLabel, permitirExcluir, rowOpts); });
   const headRow = headerRowHtml(visibleCols, showTimer, sortableHeaders, rowOpts && rowOpts.colCtx);
   return '<table class="pcp-table"><thead>'+headRow+'</thead><tbody>'+rows+'</tbody></table>';
 }
@@ -10429,19 +10884,33 @@ function toggleMapaFullscreen(){
 }
 
 /* ============================== BAIXA DE MATERIAIS ============================== */
+/* Desempenho: telas como Movimentação e Dashboard chamavam esta função uma vez POR MATERIAL
+   (centenas de vezes, cada uma percorrendo todos os pedidos). O resultado agora é reaproveitado
+   enquanto a tela é montada e descartado logo depois (microtask), então nunca fica desatualizado. */
+let __baixaRowsCache = null, __baixaEfetivaCache = null;
+function limparCacheBaixaRows(){ __baixaRowsCache = null; __baixaEfetivaCache = null; }
 function getBaixaRows(){
+  if(__baixaRowsCache) return __baixaRowsCache.slice();
+  const __matPorId = new Map(STATE.materiais.map(function(m){ return [m.id, m]; }));
   const rows = [];
   STATE.pedidos.forEach(p=>{
     if(!p.dataProg) return;
     const preProducao = isPedidoPreProducao(p);
-    if(p.corSupId){ const m=STATE.materiais.find(x=>x.id===p.corSupId); rows.push({pedidoId:p.id, op:p.op, data:p.dataProg, cliente:p.cliente, papel:"Cor Sup.", materialId:p.corSupId, materialNome:m?m.nome:"?", materialTipo:m?m.tipo:"", quantidade:Number(p.metragem||0), unidade:m?m.unidade:"m", preProducao:preProducao}); }
-    if(p.corInfId){ const m=STATE.materiais.find(x=>x.id===p.corInfId); rows.push({pedidoId:p.id, op:p.op, data:p.dataProg, cliente:p.cliente, papel:"Cor Inf.", materialId:p.corInfId, materialNome:m?m.nome:"?", materialTipo:m?m.tipo:"", quantidade:Number(p.metragem||0), unidade:m?m.unidade:"m", preProducao:preProducao}); }
-    if(p.epsId){ const m=STATE.materiais.find(x=>x.id===p.epsId); const fator=m?Number(m.fator||1):1; rows.push({pedidoId:p.id, op:p.op, data:p.dataProg, cliente:p.cliente, papel:"EPS", materialId:p.epsId, materialNome:m?m.nome:"?", materialTipo:m?m.tipo:"", quantidade:Number(p.metragem||0)*fator, unidade:m?m.unidade:"m", preProducao:preProducao}); }
+    if(p.corSupId){ const m=__matPorId.get(p.corSupId); rows.push({pedidoId:p.id, op:p.op, data:p.dataProg, cliente:p.cliente, papel:"Cor Sup.", materialId:p.corSupId, materialNome:m?m.nome:"?", materialTipo:m?m.tipo:"", quantidade:Number(p.metragem||0), unidade:m?m.unidade:"m", preProducao:preProducao}); }
+    if(p.corInfId){ const m=__matPorId.get(p.corInfId); rows.push({pedidoId:p.id, op:p.op, data:p.dataProg, cliente:p.cliente, papel:"Cor Inf.", materialId:p.corInfId, materialNome:m?m.nome:"?", materialTipo:m?m.tipo:"", quantidade:Number(p.metragem||0), unidade:m?m.unidade:"m", preProducao:preProducao}); }
+    if(p.epsId){ const m=__matPorId.get(p.epsId); const fator=m?Number(m.fator||1):1; rows.push({pedidoId:p.id, op:p.op, data:p.dataProg, cliente:p.cliente, papel:"EPS", materialId:p.epsId, materialNome:m?m.nome:"?", materialTipo:m?m.tipo:"", quantidade:Number(p.metragem||0)*fator, unidade:m?m.unidade:"m", preProducao:preProducao}); }
   });
-  return rows;
+  __baixaRowsCache = rows;
+  queueMicrotask(limparCacheBaixaRows);
+  return rows.slice();
 }
 /* Linhas que representam baixa REAL (já efetivada no estoque) — exclui Pré-produção. */
-function getEfetivaBaixaRows(){ return getBaixaRows().filter(r=>!r.preProducao); }
+function getEfetivaBaixaRows(){
+  if(__baixaEfetivaCache && __baixaRowsCache) return __baixaEfetivaCache.slice();
+  const r = getBaixaRows().filter(r=>!r.preProducao);
+  __baixaEfetivaCache = r;
+  return r.slice();
+}
 function matchesBaixaDateMaterial(r, f){
   if(f.materialId && r.materialId!==f.materialId) return false;
   if(f.tipo && r.materialTipo!==f.tipo) return false;
@@ -10499,7 +10968,7 @@ function renderBaixasScreen(){
   const preProducaoQtd = preProducaoNoFiltro.reduce((s,r)=>s+r.quantidade,0);
   const preProducaoPedidos = new Set(preProducaoNoFiltro.map(r=>r.pedidoId)).size;
 
-  const rowsHtml = filtered.map(r=>{
+  const rowsHtml = pagLinhas(filtered, function(r){
     const badge = r.preProducao ? ' <span style="font-size:9.5px;font-weight:700;letter-spacing:.03em;color:#C98A00;background:#C98A0022;border:1px solid #C98A0055;border-radius:10px;padding:1.5px 7px;white-space:nowrap">PRÉ-PRODUÇÃO</span>' : '';
     const devolverBtn = r.preProducao ? '' : '<button class="icon-btn no-print" title="Devolver ao estoque (corrigir duplicidade ou lançamento errado)" onclick="confirmDevolverBaixaRow(\''+r.pedidoId+'\',\''+r.materialId+'\',\''+r.papel+'\')">'+icon("undo",13)+'</button>';
     return '<tr>'+
@@ -10512,7 +10981,7 @@ function renderBaixasScreen(){
       '<td>'+badge+'</td>'+
       '<td class="no-print">'+devolverBtn+'</td>'+
     '</tr>';
-  }).join("");
+  }, "baixas");
   const table = filtered.length===0 ? emptyStateHtml("Nenhuma baixa encontrada para os filtros selecionados.") :
     '<table class="pcp-table"><thead><tr><th>Data</th><th>Cliente</th><th>OP</th><th>Papel</th><th>Material / Cor</th><th>Quantidade</th><th>Observação</th><th class="no-print" style="width:56px">Ações</th></tr></thead><tbody>'+rowsHtml+'</tbody></table>';
 
@@ -16696,7 +17165,7 @@ function setScreen(id){
     document.body.classList.remove("mapa-fullscreen-active");
     window.removeEventListener("keydown", mapaFullscreenKeyHandler);
   }
-  if(STATE.screen!==id) STATE.screenAnterior = STATE.screen;
+  if(STATE.screen!==id){ STATE.screenAnterior = STATE.screen; STATE.__pagLimite = {}; window.__pagTabelas = {}; }
   STATE.screen=id;
   const groupId = findNavGroupFor(id);
   if(groupId && STATE.sidebarCollapsedGroups[groupId]){
@@ -16752,6 +17221,9 @@ function renderScreen(){
     if(c) c.style.setProperty("--rot", (STATE.screen==="dashboard"||STATE.screen==="acompanhamento") ? rotEscalaDe(STATE.screen) : 1); }
   if(typeof fecharMenuColuna==="function" && document.getElementById("col-menu")) fecharMenuColuna();
   invalidateMovTotais();
+  limparCacheBaixaRows();
+  __pagSeq = 0;
+  Object.keys(window.__pagTabelas||{}).forEach(function(k){ if(k.indexOf(STATE.screen+":")===0) delete window.__pagTabelas[k]; });
   invalidarCacheFeriados();
   invalidateDiasEstoque();
   _preTotalsEstoqueCache = null;

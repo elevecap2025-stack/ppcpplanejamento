@@ -1591,6 +1591,7 @@ const ICON_PATHS = {
   clock:'<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
   maximize:'<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>',
   minimize:'<path d="M8 3v3a2 2 0 0 1-2 2H3"/><path d="M21 8h-3a2 2 0 0 1-2-2V3"/><path d="M3 16h3a2 2 0 0 1 2 2v3"/><path d="M16 21v-3a2 2 0 0 1 2-2h3"/>',
+  upload:'<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>',
   fileText:'<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><line x1="10" y1="9" x2="8" y2="9"/>',
   flag:'<path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" y1="22" x2="4" y2="15"/>',
 };
@@ -5408,7 +5409,9 @@ function openPedidoModal(mode, id){
   const html =
   '<div class="modal-overlay" onmousedown="if(event.target===this) closeModal()">'+
     '<div class="modal-card" style="max-width:760px">'+
-      '<div class="modal-header"><h3>'+(mode==="new"?"Novo Lançamento de Pedido":"Editar Pedido — OP "+escapeHtml(f.op||""))+'</h3><button type="button" class="icon-btn" onclick="closeModal()">'+icon("x",16)+'</button></div>'+
+      '<div class="modal-header"><h3>'+(mode==="new"?"Novo Lançamento de Pedido":"Editar Pedido — OP "+escapeHtml(f.op||""))+'</h3>'+
+        '<div style="display:flex;align-items:center;gap:8px">'+(mode==="new"?'<button type="button" class="btn btn-ghost" style="padding:5px 10px;font-size:12.5px" onclick="abrirImportarPedidoPdf()" title="Preencher este formulário a partir do PDF do pedido de venda (Bling)">'+icon("upload",13)+' Importar PDF</button>':'')+
+        '<button type="button" class="icon-btn" onclick="closeModal()">'+icon("x",16)+'</button></div></div>'+
       '<form id="pedido-form" onsubmit="return submitPedidoForm(event,\''+mode+'\',\''+(id||"")+'\')">'+
         '<div class="grid-3">'+
 
@@ -5548,6 +5551,629 @@ async function submitPedidoForm(event, mode, id){
   renderScreen();
   return false;
 }
+/* ============================== IMPORTAR PEDIDO DE VENDA (PDF do Bling) ==============================
+   Botão "Importar PDF" na tela Lançamentos (e dentro do "Novo Lançamento de Pedido"). Lê o PDF do
+   pedido de venda gerado pelo Bling, identifica os campos pela POSIÇÃO do texto na página (colunas
+   da tabela de itens, rótulos "Data", "Data prevista", "Cliente", "Total do pedido"…) e abre o
+   formulário de Novo Pedido já preenchido. NADA é salvo automaticamente: o usuário confere,
+   completa o que faltar (Data Prog., Situação, Equipamento…) e clica em "Salvar Pedido".
+   Destaques no formulário: verde = veio direto do PDF · amarelo = sugestão (confira) ·
+   vermelho = falta preencher. A biblioteca pdf.js só é baixada no primeiro uso. */
+const PDFJS_VERSAO_IMPORT = "3.11.174";
+const IMPORT_COR_PDF = "#16a34a", IMPORT_COR_SUG = "#d97706", IMPORT_COR_PEND = "#dc2626";
+
+function carregarPdfJsImport(){
+  if(window.pdfjsLib && window.pdfjsLib.getDocument) return Promise.resolve(window.pdfjsLib);
+  if(carregarPdfJsImport.__p) return carregarPdfJsImport.__p;
+  carregarPdfJsImport.__p = new Promise(function(resolve, reject){
+    const base = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/"+PDFJS_VERSAO_IMPORT+"/";
+    const s = document.createElement("script");
+    s.src = base+"pdf.min.js";
+    s.onload = function(){
+      if(!window.pdfjsLib){ carregarPdfJsImport.__p = null; reject(new Error("pdf.js não carregou")); return; }
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc = base+"pdf.worker.min.js";
+      resolve(window.pdfjsLib);
+    };
+    s.onerror = function(){ carregarPdfJsImport.__p = null; reject(new Error("pdf.js não carregou")); };
+    document.head.appendChild(s);
+  });
+  return carregarPdfJsImport.__p;
+}
+
+/* Abre o seletor de arquivo. Chamado pelo botão da tela Lançamentos e pelo botão do modal. */
+function abrirImportarPedidoPdf(){
+  const inp = document.createElement("input");
+  inp.type = "file"; inp.accept = "application/pdf,.pdf"; inp.style.display = "none";
+  inp.onchange = function(){
+    const file = inp.files && inp.files[0];
+    if(inp.parentNode) inp.parentNode.removeChild(inp);
+    if(file) importarPedidoPdf(file);
+  };
+  document.body.appendChild(inp);
+  inp.click();
+}
+
+async function importarPedidoPdf(file){
+  if(importarPedidoPdf.__ocupado) return;
+  if(!/\.pdf$/i.test(file.name||"") && file.type!=="application/pdf"){ showToast("error","Escolha um arquivo PDF do pedido de venda."); return; }
+  importarPedidoPdf.__ocupado = true;
+  showToast("info","Lendo o PDF "+(file.name||"")+"…");
+  try{
+    const lib = await carregarPdfJsImport();
+    const buf = await file.arrayBuffer();
+    const doc = await lib.getDocument({data:new Uint8Array(buf)}).promise;
+    const paginas = [];
+    for(let n=1;n<=doc.numPages;n++){
+      const pg = await doc.getPage(n);
+      const tc = await pg.getTextContent();
+      paginas.push(tokensDaPaginaPdf(tc.items));
+    }
+    const dados = parsePedidoBlingPdf(paginas);
+    if(!dados.itens.length && !dados.numero && !dados.cliente.nome){
+      showToast("error","Não reconheci este PDF como um pedido de venda do Bling. Confira o arquivo.");
+      return;
+    }
+    dados.arquivo = file.name||"";
+    escolherItemEImportar(dados);
+  }catch(err){
+    console.error("[Importar PDF]", err);
+    showToast("error", /pdf\.js/.test(err && err.message || "") ? "Não foi possível carregar o leitor de PDF — verifique sua conexão e tente de novo." : "Não foi possível ler este PDF: "+(err && err.message ? err.message : "erro desconhecido"));
+  }finally{
+    importarPedidoPdf.__ocupado = false;
+  }
+}
+
+function tokensDaPaginaPdf(items){
+  return (items||[]).filter(function(it){ return it && typeof it.str==="string" && it.str.trim(); }).map(function(it){
+    return {str:it.str.replace(/\s+/g," ").trim(), x:it.transform[4], y:it.transform[5], w:it.width||0, h:it.height||Math.abs(it.transform[3])||0};
+  });
+}
+
+/* ---------- utilidades de texto ---------- */
+function impNorm(s){ return String(s==null?"":s).normalize("NFD").replace(/[̀-ͯ]/g,"").toUpperCase().replace(/\s+/g," ").trim(); }
+function impNum(s){ const t = String(s||"").replace(/[^\d,.\-]/g,""); if(!t) return null; const n = Number(t.replace(/\./g,"").replace(",",".")); return isNaN(n)?null:n; }
+function impDataISO(s){ const m = String(s||"").match(/(\d{2})\/(\d{2})\/(\d{4})/); return m ? m[3]+"-"+m[2]+"-"+m[1] : ""; }
+const IMP_RE_DINHEIRO = /^-?\d{1,3}(\.\d{3})*,\d{2,4}$|^-?\d+,\d{2,4}$/;
+const IMP_RE_DATA = /^\d{2}\/\d{2}\/\d{4}$/;
+function impMesmaLinha(a, b, tol){ return Math.abs(a.y - b.y) <= (tol||3); }
+function impAcharRotulo(toks, rotulo){
+  const alvo = impNorm(rotulo);
+  return toks.find(function(t){ return impNorm(t.str)===alvo; }) || null;
+}
+/* Valor à direita do rótulo, na mesma linha (tolerância vertical para rótulos de 2 linhas). */
+function impValorADireita(toks, rot, re, tolY){
+  if(!rot) return null;
+  const cands = toks.filter(function(t){ return t!==rot && t.x > rot.x + 2 && Math.abs(t.y-rot.y) <= (tolY||3) && (!re || re.test(t.str)); });
+  cands.sort(function(a,b){ return (Math.abs(a.y-rot.y)-Math.abs(b.y-rot.y)) || (a.x-b.x); });
+  return cands[0] || null;
+}
+/* Agrupa tokens em linhas (de cima pra baixo) e junta o texto da linha. */
+function impLinhas(toks){
+  const ord = toks.slice().sort(function(a,b){ return (b.y-a.y) || (a.x-b.x); });
+  const linhas = [];
+  ord.forEach(function(t){
+    const l = linhas.find(function(L){ return Math.abs(L.y - t.y) <= 2.5; });
+    if(l) l.toks.push(t); else linhas.push({y:t.y, toks:[t]});
+  });
+  linhas.forEach(function(L){
+    L.toks.sort(function(a,b){ return a.x-b.x; });
+    L.str = L.toks.map(function(t){ return t.str; }).join(" ").replace(/\s+/g," ").trim();
+    L.x = L.toks[0].x;
+    L.h = Math.max.apply(null, L.toks.map(function(t){ return t.h; }));
+    L.w = L.toks[L.toks.length-1].x + L.toks[L.toks.length-1].w - L.x;
+  });
+  return linhas.sort(function(a,b){ return b.y-a.y; });
+}
+
+/* Vocabulário usado para remontar palavras que o Bling quebra no meio da linha
+   ("AM" + "ADEIRADO" → "AMADEIRADO"; "30M" + "M" → "30MM"). Inclui as palavras do
+   cadastro (matérias-primas, materiais de pedidos anteriores, cidades, tipos). */
+const IMP_VOCAB_BASE = ("TELHA TELHAS TRAPEZOIDAL ONDULADA COLONIAL SANDUICHE SEMI PINTURA PINTADA PINTADO PRE COM SEM EPS PU PIR "+
+  "FORRO BANDEJA AMADEIRADO AMADEIRADA GARAPEIRA CUMEEIRA ACABAMENTO RUFO CALHA PINGADEIRA CANTONEIRA CANALETA "+
+  "PARAFUSO PARAFUSOS ARRUELA VEDACAO MM MT MTS UN UND PC PCS KG CM M M2 BRANCO BRANCA PRETO PRETA CINZA AZUL VERMELHO "+
+  "VERMELHA VERDE BEGE MARROM TERRACOTA CERAMICA GALVALUME ZINCADO ZINCADA SUP INF SUPERIOR INFERIOR FILME METALICO "+
+  "ALUMINIO ALUMINIZADO PERFIL PERFIS TERMOACUSTICA TERMICA ACUSTICA DE DA DO E X COR CORES LISO LISA ONDA ESPESSURA "+
+  "ARGILA IMBUIA CEREJEIRA CARVALHO NOGUEIRA IPE MOGNO PINUS FREIJO MADEIRA RAL ESCURO ESCURA CLARO CLARA GRAFITE CHUMBO").split(" ");
+function impVocab(){
+  const set = new Set(IMP_VOCAB_BASE);
+  try{
+    const add = function(s){ impNorm(s).split(/[^A-Z0-9]+/).forEach(function(w){ if(w.length>=2) set.add(w); }); };
+    if(typeof STATE!=="undefined" && STATE){
+      (STATE.materiais||[]).forEach(function(m){ add(m.nome); });
+      (STATE.pedidos||[]).forEach(function(p){ add(p.material); });
+      (STATE.cidades||[]).forEach(function(c){ add(c.nome); });
+      (STATE.tipoOptions||[]).forEach(add);
+    }
+  }catch(e){}
+  return set;
+}
+function impPalavraConhecida(w, vocab){
+  const n = impNorm(w);
+  if(!n) return false;
+  if(vocab.has(n)) return true;
+  if(/^\d+([.,]\d+)?(MM|CM|M|MT|MTS|M2|KG)$/.test(n)) return true;
+  if(/^TP\d+(\/\d+)?$/.test(n)) return true;
+  if(/^\d+([.,]\d+)?$/.test(n)) return true;
+  return false;
+}
+/* Decide se a quebra entre a linha anterior e a seguinte foi num espaço ou no meio de uma palavra. */
+function impJuntarQuebra(ant, prox, vocab, larguraMax){
+  const L = (ant.str.match(/(\S+)$/)||["",""])[1], R = (prox.str.match(/^(\S+)/)||["",""])[1];
+  if(!L || !R) return ant.str+" "+prox.str;
+  if(!/[A-Za-z0-9À-ÿ]$/.test(L) || !/^[A-Za-z0-9À-ÿ]/.test(R)) return ant.str+" "+prox.str;
+  /* Linha claramente mais curta que a coluna → a quebra foi num espaço. */
+  const mediaChar = ant.str.length ? ant.w/ant.str.length : 0;
+  if(larguraMax && mediaChar && ant.w + 2*mediaChar < larguraMax) return ant.str+" "+prox.str;
+  const J = L+R;
+  const nL = impNorm(L), nR = impNorm(R);
+  if(/^\d+([.,]\d+)?$/.test(nL) && /^(MM|CM|M|MT|MTS|M2|KG|UN|UND|PC|PCS)$/.test(nR)) return ant.str+" "+prox.str;
+  if(impPalavraConhecida(J, vocab)) return ant.str+prox.str;
+  const kL = impPalavraConhecida(L, vocab), kR = impPalavraConhecida(R, vocab);
+  if(kL || kR) return ant.str+" "+prox.str;
+  if(nL.length<=2 || nR.length<=2) return ant.str+prox.str;
+  return ant.str+" "+prox.str;
+}
+function impJuntarLinhas(linhas, vocab){
+  if(!linhas.length) return "";
+  const larguraMax = linhas.length>1 ? Math.max.apply(null, linhas.map(function(l){ return l.w; })) : 0;
+  let acc = {str:linhas[0].str, w:linhas[0].w};
+  for(let i=1;i<linhas.length;i++){
+    const txt = impJuntarQuebra({str:linhas[i-1].str, w:linhas[i-1].w}, linhas[i], vocab, larguraMax);
+    /* txt = linha anterior + (espaço?) + linha atual; troca só o final do acumulado */
+    acc.str = acc.str.slice(0, acc.str.length - linhas[i-1].str.length) + txt;
+  }
+  return acc.str.replace(/\s+/g," ").trim();
+}
+
+/* ---------- leitura do pedido ---------- */
+function parsePedidoBlingPdf(paginas){
+  const vocab = impVocab();
+  const p1 = paginas[0] || [];
+  const out = {numero:"", dataVenda:"", dataPrevista:"", cliente:{nome:"",doc:"",ie:"",endereco:"",cep:"",cidade:"",uf:"",fone:""},
+    vendedor:"", loja:"", itens:[], totalProdutos:null, totalPedido:null, totais:{}, parcelas:[], observacoes:""};
+
+  /* Número do pedido: título "Pedido 20305" ou o valor ao lado de "Número do pedido". */
+  const tit = p1.find(function(t){ return /^Pedido\s+(de\s+venda\s+)?(n[º°o.]*\s*)?\d+$/i.test(t.str); });
+  if(tit) out.numero = (tit.str.match(/(\d+)$/)||["",""])[1];
+  const rotNum = impAcharRotulo(p1, "Número do") || impAcharRotulo(p1, "Número do pedido") || impAcharRotulo(p1, "Nº do pedido");
+  if(!out.numero && rotNum){ const v = impValorADireita(p1, rotNum, /^\d+$/, 10); if(v) out.numero = v.str; }
+
+  const rotData = impAcharRotulo(p1, "Data") || impAcharRotulo(p1, "Data da venda") || impAcharRotulo(p1, "Data do pedido");
+  const vData = impValorADireita(p1, rotData, IMP_RE_DATA, 4); if(vData) out.dataVenda = impDataISO(vData.str);
+  const rotPrev = impAcharRotulo(p1, "Data prevista") || impAcharRotulo(p1, "Data de entrega") || impAcharRotulo(p1, "Previsão de entrega");
+  const vPrev = impValorADireita(p1, rotPrev, IMP_RE_DATA, 4); if(vPrev) out.dataPrevista = impDataISO(vPrev.str);
+
+  /* Bloco do cliente: linhas abaixo de "Cliente", à esquerda do quadro do número/data, acima de "Vendedor". */
+  const rotCli = impAcharRotulo(p1, "Cliente");
+  const rotVend = impAcharRotulo(p1, "Vendedor");
+  const rotLoja = impAcharRotulo(p1, "Loja");
+  if(rotCli){
+    const limX = rotNum ? rotNum.x - 4 : (rotData ? rotData.x - 4 : 9999);
+    const limY = rotVend ? rotVend.y + 2 : rotCli.y - 90;
+    const ls = impLinhas(p1.filter(function(t){ return t.y < rotCli.y - 2 && t.y > limY && t.x < limX; }));
+    const end = [];
+    ls.forEach(function(L, i){
+      const s = L.str;
+      if(i===0){ out.cliente.nome = s.replace(/[,;]\s*$/,""); return; }
+      let m;
+      if((m = s.match(/(CNPJ|CPF)\s*:?\s*([\d./\-]+)/i))) out.cliente.doc = m[1].toUpperCase()+" "+m[2];
+      if((m = s.match(/\bIE\s*:?\s*([\dA-Z./\-]+)/i)) && !/^(CNPJ|CPF)/i.test(s)) out.cliente.ie = m[1];
+      if((m = s.match(/Fone\s*:?\s*(.+)$/i))){ out.cliente.fone = m[1].trim(); return; }
+      if((m = s.match(/^(\d{5}-?\d{3})\s*-\s*(.+?)\s*,\s*([A-Z]{2})\s*$/i))){ out.cliente.cep = m[1]; out.cliente.cidade = m[2].trim(); out.cliente.uf = m[3].toUpperCase(); return; }
+      if(/^(CNPJ|CPF|IE)\b/i.test(s)) return;
+      end.push(s);
+    });
+    out.cliente.endereco = end.join(" ").replace(/\s+/g," ").trim();
+  }
+  if(rotVend){
+    const limX = rotLoja && rotLoja.x > rotVend.x ? rotLoja.x - 4 : 9999;
+    const v = p1.filter(function(t){ return t.y < rotVend.y - 2 && t.y > rotVend.y - 30 && t.x < limX; }).sort(function(a,b){ return b.y-a.y; })[0];
+    if(v) out.vendedor = v.str;
+  }
+  if(rotLoja){
+    const v = p1.filter(function(t){ return t.y < rotLoja.y - 2 && t.y > rotLoja.y - 30 && t.x >= rotLoja.x - 4 && t.x < rotLoja.x + 160; }).sort(function(a,b){ return b.y-a.y; })[0];
+    if(v) out.loja = v.str;
+  }
+
+  /* Itens: em cada página, cabeçalho "Un." / "Qtd." define as colunas. Cada item tem uma
+     linha "âncora" com unidade + quantidade + valor unitário + total; o texto da coluna
+     de descrição é distribuído entre as âncoras (o Bling centraliza a linha da tabela). */
+  paginas.forEach(function(toks){
+    const un = toks.find(function(t){ return impNorm(t.str)==="UN." || impNorm(t.str)==="UN"; });
+    const qtd = un && toks.find(function(t){ return /^QTD\.?$|^QUANTIDADE$/.test(impNorm(t.str)) && impMesmaLinha(t, un, 6); });
+    if(!un || !qtd) return;
+    const cabec = toks.filter(function(t){ return Math.abs(t.y-un.y) <= 10 && /^(IMAGEM|CODIGO|PRODUTO|UN\.?|LOCALIZACAO|QTD\.?|VALOR UNITARIO|TOTAL|DESCRICAO)/.test(impNorm(t.str)); });
+    const rotDesc = toks.find(function(t){ return /^(CODIGO E DESCRICAO|DESCRICAO|PRODUTO)/.test(impNorm(t.str)) && Math.abs(t.y-un.y) <= 10; });
+    const rotLoc = toks.find(function(t){ return /^LOCALIZACAO/.test(impNorm(t.str)) && impMesmaLinha(t, un, 6); });
+    const descX = rotDesc ? rotDesc.x : un.x - 110;
+    const topo = Math.min.apply(null, cabec.map(function(t){ return t.y; })) - 1;
+    const fimRot = toks.filter(function(t){ return t.y < topo && /^(N[°º] DE ITENS|TOTAL DE PRODUTOS|TOTAL DO PEDIDO|PARCELAS|OBSERVACOES)$/.test(impNorm(t.str)); });
+    const fundo = fimRot.length ? Math.max.apply(null, fimRot.map(function(t){ return t.y; })) + 1 : -1;
+    const tab = toks.filter(function(t){ return t.y < topo && t.y > fundo; });
+    const ancoras = tab.filter(function(t){
+      return t.x >= un.x - 4 && t.x <= un.x + 14 && /^[A-Za-z0-9²]{1,5}$/.test(t.str) && !IMP_RE_DINHEIRO.test(t.str);
+    }).map(function(u){
+      const lin = tab.filter(function(t){ return impMesmaLinha(t, u) && t.x > u.x; }).sort(function(a,b){ return a.x-b.x; });
+      const nums = lin.filter(function(t){ return IMP_RE_DINHEIRO.test(t.str) || /^\d+$/.test(t.str); });
+      if(!nums.length) return null;
+      const loc = lin.filter(function(t){ return nums.indexOf(t)<0 && (!rotLoc || t.x >= rotLoc.x - 4); }).map(function(t){ return t.str; }).join(" ");
+      return {un:u.str.toUpperCase(), y:u.y, h:u.h,
+        total: impNum(nums[nums.length-1].str),
+        unitario: nums.length>=2 ? impNum(nums[nums.length-2].str) : null,
+        qtd: nums.length>=3 ? impNum(nums[nums.length-3].str) : (nums.length===1 ? null : impNum(nums[0].str)),
+        localizacao: loc};
+    }).filter(Boolean).sort(function(a,b){ return b.y-a.y; });
+    if(!ancoras.length) return;
+    const linhasDesc = impLinhas(tab.filter(function(t){ return t.x >= descX - 6 && t.x < un.x - 4; }));
+    /* Distribui as linhas entre as âncoras: o bloco do item k é simétrico em torno da âncora. */
+    const grupos = ancoras.map(function(){ return []; });
+    let k = 0, topoK = null;
+    linhasDesc.forEach(function(L){
+      if(topoK===null) topoK = L.y + L.h;
+      if(k < ancoras.length-1){
+        const centro = ancoras[k].y + ancoras[k].h/2;
+        const baseEsperada = 2*centro - topoK;
+        if(L.y + L.h < baseEsperada - 2 && grupos[k].length){ k++; topoK = L.y + L.h; }
+      }
+      grupos[k].push(L);
+    });
+    ancoras.forEach(function(a, i){
+      const ls = grupos[i];
+      const hMax = ls.length ? Math.max.apply(null, ls.map(function(l){ return l.h; })) : 0;
+      const nome = [], compl = []; let codigo = "";
+      ls.forEach(function(L){
+        if(L.x > descX + 12 && !/\s/.test(L.str) && /^[A-Za-z0-9][A-Za-z0-9\-./]{2,}$/.test(L.str) && !codigo){ codigo = L.str; return; }
+        if(hMax && L.h < hMax - 0.6) compl.push(L); else if(compl.length) compl.push(L); else nome.push(L);
+      });
+      out.itens.push({descricao: impJuntarLinhas(nome, vocab), complemento: impJuntarLinhas(compl, vocab), codigo: codigo,
+        un:a.un, qtd:a.qtd, unitario:a.unitario, total:a.total, localizacao:a.localizacao});
+    });
+  });
+
+  /* Totais (bloco à direita, abaixo dos itens): "Rótulo ....... valor" na mesma linha. */
+  paginas.forEach(function(toks){
+    toks.forEach(function(t){
+      const n = impNorm(t.str);
+      if(/^(N[°º] DE ITENS|TOTAL DE PRODUTOS|TOTAL DO PEDIDO|TOTAL DOS PRODUTOS|DESCONTO|FRETE|VALOR DO FRETE|OUTRAS DESPESAS|TOTAL)$/.test(n)){
+        const v = impValorADireita(toks, t, IMP_RE_DINHEIRO, 3);
+        if(v) out.totais[n] = impNum(v.str);
+      }
+    });
+  });
+  out.totalProdutos = out.totais["TOTAL DE PRODUTOS"]!=null ? out.totais["TOTAL DE PRODUTOS"] : (out.totais["TOTAL DOS PRODUTOS"]!=null ? out.totais["TOTAL DOS PRODUTOS"] : null);
+  out.totalPedido = out.totais["TOTAL DO PEDIDO"]!=null ? out.totais["TOTAL DO PEDIDO"] : out.totalProdutos;
+
+  /* Parcelas: linhas abaixo do cabeçalho "Dias / Data vencimento / Forma de pagamento / Valor". */
+  paginas.forEach(function(toks){
+    const rotForma = toks.find(function(t){ return impNorm(t.str)==="FORMA DE PAGAMENTO"; });
+    if(!rotForma) return;
+    const rotObsP = toks.find(function(t){ return impNorm(t.str)==="OBSERVACAO" && impMesmaLinha(t, rotForma); });
+    const rotObsGeral = toks.find(function(t){ return impNorm(t.str)==="OBSERVACOES" && t.y < rotForma.y; });
+    const limY = rotObsGeral ? rotObsGeral.y + 2 : -1;
+    impLinhas(toks.filter(function(t){ return t.y < rotForma.y - 3 && t.y > limY; })).forEach(function(L){
+      const dt = L.toks.find(function(t){ return IMP_RE_DATA.test(t.str); });
+      const val = L.toks.find(function(t){ return IMP_RE_DINHEIRO.test(t.str); });
+      if(!dt && !val) return;
+      const forma = L.toks.filter(function(t){ return t.x >= rotForma.x - 4 && t!==val && t!==dt && (!rotObsP || t.x < rotObsP.x - 4); }).map(function(t){ return t.str; }).join(" ");
+      const obs = rotObsP ? L.toks.filter(function(t){ return t.x >= rotObsP.x - 4 && t!==val; }).map(function(t){ return t.str; }).join(" ") : "";
+      out.parcelas.push({vencimento: dt ? dt.str : "", forma: forma, valor: val ? impNum(val.str) : null, obs: obs});
+    });
+  });
+
+  /* Observações do pedido: tudo abaixo do rótulo "Observações" (pode continuar na próxima página). */
+  const obsLinhas = [];
+  paginas.forEach(function(toks, pi){
+    const rot = toks.find(function(t){ return impNorm(t.str)==="OBSERVACOES"; });
+    if(rot){ impLinhas(toks.filter(function(t){ return t.y < rot.y - 2; })).forEach(function(L){ obsLinhas.push(L.str); }); }
+  });
+  out.observacoes = obsLinhas.join("\n");
+  return out;
+}
+
+/* Remove do texto de observações os avisos-padrão que vêm em todo pedido (cuidados com o
+   material, conferência na entrega, dados bancários) — fica só o que é deste pedido. */
+function impObservacoesUteis(txt){
+  if(!txt) return "";
+  const paras = [];
+  txt.split("\n").forEach(function(l){
+    const s = l.trim(); if(!s) return;
+    if(/^-/.test(s) || !paras.length) paras.push(s.replace(/^-\s*/,"")); else paras[paras.length-1] += " "+s;
+  });
+  const padrao = /CUIDADOS COM O MATERIAL|ARMAZENAR EM LUGAR|AMBIENTES CORROSIVOS|DEVERA SER CONFERID|RECLAMACOES POSTERIORES|DADOS PARA PAGAMENTO|DADOS BANCARIOS|\bPIX\s*:|\bAG\.|\bC\/C\b|BANCO\s*:/;
+  return paras.filter(function(p){ return !padrao.test(impNorm(p)); }).join(" · ");
+}
+
+/* ---------- casamento com o cadastro ---------- */
+const IMP_STOP = new Set(["BOBINA","COR","DE","DA","DO","DOS","DAS","COM","SEM","E","MM","MT","M","TELHA","PINTURA","PINTADA","PINTADO","KG","UN","X","EPS","A","O","EM","LADO","FACE"]);
+/* "BRANCA"/"BRANCO", "AMADEIRADA"/"AMADEIRADO": compara sem a letra final de gênero. */
+function impTokens(s){ return impNorm(s).replace(/(\d)\.(\d)/g,"$1,$2").split(/[^A-Z0-9,]+/).filter(function(w){ return w && !IMP_STOP.has(w); })
+  .map(function(w){ return (w.length>=5 && /[A-Z]{4}[AO]$/.test(w)) ? w.slice(0,-1) : w; }); }
+function impPontuarNome(texto, nome){
+  const tt = impTokens(texto); if(!tt.length) return 0;
+  let sc = 0, forte = false;
+  impTokens(nome).forEach(function(w){
+    if(tt.indexOf(w)>=0){
+      if(/^\d{3,}$/.test(w)){ sc += 3; forte = true; }
+      else if(/^\d+,\d+$/.test(w)) sc += 0.5;
+      else if(w.length>=4){ sc += 2; forte = true; }
+      else sc += 0.5;
+    } else if(w.length>=5 && tt.some(function(t){ return t.length>=5 && (t.indexOf(w)===0 || w.indexOf(t)===0); })){ sc += 1.5; forte = true; }
+  });
+  return forte ? sc : 0;
+}
+function impMelhorMaterial(texto, lista, excluirId){
+  if(!texto) return null;
+  const inativo = function(m){ try{ return typeof materialInativo==="function" && materialInativo(m.id); }catch(e){ return false; } };
+  const sc = lista.filter(function(m){ return m.id!==excluirId && !inativo(m); })
+    .map(function(m){ return {m:m, s:impPontuarNome(texto, m.nome)}; })
+    .filter(function(x){ return x.s>=2; }).sort(function(a,b){ return b.s-a.s; });
+  if(!sc.length) return null;
+  if(sc.length>1 && sc[1].s===sc[0].s) return {m:sc[0].m, s:sc[0].s, empate:true};
+  return {m:sc[0].m, s:sc[0].s, empate:false};
+}
+function impChaveCliente(s){ return impNorm(s).replace(/[^A-Z0-9 ]/g," ").replace(/\b(LTDA|ME|EPP|EIRELI|SA|S A|MEI|CIA)\b/g," ").replace(/\s+/g," ").trim(); }
+function impMaisComum(arr){
+  const c = {}; let best = "", n = 0;
+  arr.forEach(function(v){ if(!v) return; c[v] = (c[v]||0)+1; if(c[v]>n){ n=c[v]; best=v; } });
+  return best;
+}
+function impPerfil(s){ const m = impNorm(s).match(/\bTP\s?-?\d+\b|\bCOLONIAL\b|\bONDULADA\b/); return m ? m[0].replace(/[\s-]/g,"") : ""; }
+
+/* Monta os valores do formulário a partir do PDF + histórico de pedidos. */
+function montarImportacaoPedido(dados, item){
+  const pdf = {}, sug = {}, pend = [], avisos = [], info = [];
+  const pedidos = STATE.pedidos||[];
+  const nomeItem = item ? item.descricao : "";
+  const compl = item ? item.complemento : "";
+  const tudo = impNorm(nomeItem+" "+compl);
+
+  if(dados.numero){
+    pdf.op = dados.numero;
+    const dup = pedidos.find(function(p){ return String(p.op||"").trim()===dados.numero; });
+    if(dup) avisos.push("Já existe um pedido com OP "+dados.numero+" ("+(dup.cliente||"—")+"). Confira para não lançar em duplicidade.");
+  }
+  if(dados.cliente.nome){
+    const chave = impChaveCliente(dados.cliente.nome);
+    const existente = uniqueClientNames().find(function(n){ return impChaveCliente(n)===chave; });
+    pdf.cliente = existente || dados.cliente.nome;
+    if(existente && existente!==dados.cliente.nome) info.push("Cliente reconhecido no cadastro como “"+existente+"”.");
+  }
+  if(dados.dataVenda) pdf.dataVenda = dados.dataVenda;
+  if(dados.dataPrevista) pdf.dataEntrega = dados.dataPrevista;
+  if(nomeItem) pdf.material = nomeItem;
+  if(item && item.qtd!=null && /^(MT|M|ML|MTS|M2|M²)$/.test(item.un)) pdf.metragem = item.qtd;
+  else if(item && item.qtd!=null){ sug.metragem = item.qtd; avisos.push("O item está em "+item.un+" (não em metros) — confira a Metragem."); }
+  const valor = (dados.__itensProducao<=1 && dados.totalPedido!=null) ? dados.totalPedido : (item ? item.total : null);
+  if(valor!=null) pdf.valorVenda = valor.toFixed(2);
+
+  /* Medidas de corte do complemento (ex.: "04 UN X 4,10 MT 02 UN X 3,70 MT") — conferidas com a metragem. */
+  const medidas = []; let somaMed = 0;
+  (impNorm(compl).match(/(\d+)\s*(?:UN|UND|PC|PCS)?\s*X\s*(\d+(?:[.,]\d+)?)\s*(?:MTS?|M)\b/g)||[]).forEach(function(s){
+    const m = s.match(/(\d+)\s*(?:UN|UND|PC|PCS)?\s*X\s*(\d+(?:[.,]\d+)?)/);
+    const q = Number(m[1]), c = Number(m[2].replace(",","."));
+    medidas.push(m[1]+" × "+m[2].replace(".",",")+" m"); somaMed += q*c;
+  });
+  if(medidas.length && pdf.metragem!=null){
+    if(Math.abs(somaMed - pdf.metragem) < 0.05) info.push("Medidas do item conferem com a metragem ("+fmtNum(pdf.metragem)+" m).");
+    else avisos.push("As medidas do item somam "+fmtNum(somaMed)+" m, mas a quantidade do pedido é "+fmtNum(pdf.metragem)+" m.");
+  }
+
+  /* Cidade (cadastro) e Regional (a mais usada nos pedidos dessa cidade/cliente). */
+  if(dados.cliente.cidade){
+    const nc = impNorm(dados.cliente.cidade);
+    const cid = (STATE.cidades||[]).find(function(c){ return impNorm(c.nome)===nc; })
+      || (STATE.cidades||[]).find(function(c){ const n = impNorm(c.nome); return n.indexOf(nc)===0 || nc.indexOf(n)===0; });
+    if(cid) pdf.cidadeId = cid.id;
+    else { pend.push("cidadeId"); avisos.push("Cidade “"+dados.cliente.cidade+"” não está cadastrada — use o “+” do campo Cidade para cadastrar."); }
+  }
+  const regMap = STATE.pedidosRegional||{};
+  let reg = "";
+  if(pdf.cidadeId) reg = impMaisComum(pedidos.filter(function(p){ return p.cidadeId===pdf.cidadeId; }).map(function(p){ return regMap[p.id]; }));
+  if(!reg && pdf.cliente) reg = impMaisComum(pedidos.filter(function(p){ return impChaveCliente(p.cliente)===impChaveCliente(pdf.cliente); }).map(function(p){ return regMap[p.id]; }));
+  if(reg) sug.regional = reg;
+
+  /* Pedido-modelo: o mais recente com o mesmo material (ou o mesmo perfil) — dele vêm as
+     sugestões de Tipo, EPS, Equipamento, Cumeeira e etapas de Pintura/Colagem. */
+  const nMat = impNorm(nomeItem);
+  const recentes = pedidos.slice().sort(function(a,b){ return String(b.dataProg||"").localeCompare(String(a.dataProg||"")); });
+  const modelo = nMat ? recentes.find(function(p){ return impNorm(p.material)===nMat; }) : null;
+  const perfil = impPerfil(nomeItem);
+  const mesmosPerfil = perfil ? recentes.filter(function(p){ return impPerfil(p.material)===perfil; }) : [];
+
+  /* Tipo */
+  const tipos = STATE.tipoOptions||[];
+  const achaTipo = function(nome){ return tipos.find(function(t){ return impNorm(t)===impNorm(nome); }) || ""; };
+  let tipo = modelo && modelo.tipo && tipos.indexOf(modelo.tipo)>=0 ? modelo.tipo : "";
+  if(!tipo){
+    const temEps = /\bEPS\b|\bPU\b|\bPIR\b/.test(tudo);
+    if(/SEMI[\s-]?SANDUICHE/.test(tudo)) tipo = achaTipo("Semi-Sanduíche");
+    else if(/SANDUICHE/.test(tudo)) tipo = achaTipo("Sanduíche");
+    else if(/COLONIAL/.test(tudo)) tipo = achaTipo(temEps ? "Colonial" : "Colonial Simples") || achaTipo("Colonial");
+    else if(temEps && /FORRO|BANDEJA|\bINF\b|INFERIOR/.test(tudo)) tipo = achaTipo("Sanduíche");
+    else if(temEps) tipo = achaTipo("Semi-Sanduíche");
+    else if(/BANDEJA/.test(tudo) && !/TELHA/.test(tudo)) tipo = achaTipo("Bandeja");
+    else if(/TELHA/.test(tudo)) tipo = achaTipo("Simples");
+  }
+  if(tipo) sug.tipo = tipo; else pend.push("tipo");
+
+  /* Cores: trecho depois de "SUP" (superior) e depois de "INF"/"FORRO" (inferior). */
+  const bobinas = (STATE.materiais||[]).filter(function(m){ return m.tipo==="Bobina"; });
+  const segSup = (tudo.match(/\bSUP(?:ERIOR)?\b\.?\s*(.*?)(?=\bINF(?:ERIOR)?\b|$)/)||["",""])[1];
+  let segInf = (tudo.match(/\bINF(?:ERIOR)?\b\.?\s*(.*?)(?=\bSUP(?:ERIOR)?\b|$)/)||["",""])[1];
+  if(!segInf && /FORRO/.test(tudo)) segInf = (impNorm(nomeItem).match(/FORRO\s+(.*?)(?=\+|$)/)||["",""])[1];
+  const textoSup = segSup || impNorm(nomeItem+" "+compl).replace(/\bFORRO\b.*?(\+|$)/,"");
+  const espessura = (impNorm(nomeItem).match(/(\d+[.,]\d+)\s*MM/)||["",""])[1];
+  const sup = impMelhorMaterial(textoSup+" "+espessura, bobinas);
+  if(sup){ sug.corSupId = sup.m.id; if(sup.empate) avisos.push("Mais de uma bobina combina com a cor superior — confira a Cor Sup."); }
+  else if(bobinas.length) pend.push("corSupId");
+  if(segInf){
+    const inf = impMelhorMaterial(segInf+" "+espessura, bobinas, null);
+    if(inf) sug.corInfId = inf.m.id; else if(tipo && /SANDUICHE/.test(impNorm(tipo)) && !/SEMI/.test(impNorm(tipo))) pend.push("corInfId");
+  }
+
+  /* EPS: espessura do texto ("EPS 30MM") casada com o cadastro. */
+  if(/\bEPS\b/.test(tudo)){
+    const epsMats = (STATE.materiais||[]).filter(function(m){ return m.tipo==="EPS"; });
+    const esp = (tudo.match(/EPS\s*(?:DE\s*)?(\d+)\s*(?:MM|M)?/)||["",""])[1];
+    let eps = null;
+    if(esp){
+      const cands = epsMats.filter(function(m){ return new RegExp("(^|[^0-9])"+esp+"([^0-9]|$)").test(impNorm(m.nome)); });
+      if(cands.length===1) eps = cands[0];
+      else if(cands.length>1){ eps = (modelo && cands.find(function(m){ return m.id===modelo.epsId; })) || cands[0]; avisos.push("Mais de um EPS de "+esp+" mm no cadastro — confira o EPS."); }
+    }
+    if(!eps && !esp && epsMats.length===1) eps = epsMats[0];
+    if(!eps && modelo && modelo.epsId) eps = epsMats.find(function(m){ return m.id===modelo.epsId; }) || null;
+    if(eps) sug.epsId = eps.id; else { pend.push("epsId"); if(esp) avisos.push("Não achei EPS de "+esp+" mm no cadastro — escolha o EPS manualmente."); }
+  }
+
+  /* Etapas */
+  if(modelo){ sug.temPintura = !!modelo.temPintura; sug.temColagem = !!modelo.temColagem; }
+  else {
+    if(/\bPINTURA\b/.test(tudo)) sug.temPintura = true;
+    if(/\bEPS\b|\bPU\b|\bPIR\b/.test(tudo)) sug.temColagem = true;
+  }
+
+  /* Equipamento (Cor Sup.): do pedido-modelo, ou o mais usado em pedidos do mesmo perfil. */
+  let eq = modelo && modelo.equipamentoId ? modelo.equipamentoId : "";
+  if(!eq && mesmosPerfil.length) eq = impMaisComum(mesmosPerfil.slice(0,30).map(function(p){ return p.equipamentoId; }));
+  if(eq && (STATE.equipamentos||[]).some(function(e){ return e.id===eq; })) sug.equipamentoId = eq; else pend.push("equipamentoId");
+
+  /* Cumeeira / acabamento: outros itens do pedido com essas palavras. */
+  const outros = dados.itens.filter(function(i){ return i!==item; });
+  const txtOutros = impNorm(outros.map(function(i){ return i.descricao; }).join(" "));
+  const cumOpts = STATE.cumeeiraOptions||[];
+  const achaCum = function(n){ return cumOpts.find(function(t){ return impNorm(t)===impNorm(n); }) || ""; };
+  let cum = "";
+  if(/CUMEEIRA/.test(txtOutros) && /ACABAMENTO|RUFO/.test(txtOutros)) cum = achaCum("Cumeeira/Acab");
+  else if(/CUMEEIRA/.test(txtOutros)) cum = achaCum("Cumeeira");
+  else if(/ACABAMENTO|RUFO/.test(txtOutros)) cum = achaCum("Acabamento");
+  else if(/CANTONEIRA|CANALETA/.test(txtOutros)) cum = achaCum("Cantoneira/Canaleta");
+  if(cum) sug.cumeeira = cum;
+
+  /* Cliente retira? */
+  const obsUteis = impObservacoesUteis(dados.observacoes);
+  if(/CLIENTE\s+RETIRA|RETIRADA\s+(NA|PELO|NO)|\bRETIRA\b/.test(impNorm(obsUteis))) sug.retirada = true;
+
+  /* Observações: o que é útil pra produção/entrega e não tem campo próprio. */
+  const linhasObs = [];
+  if(compl) linhasObs.push("Item: "+compl+(medidas.length ? "  [medidas: "+medidas.join(" + ")+"]" : ""));
+  if(item && item.codigo) linhasObs.push("Código: "+item.codigo);
+  if(outros.length) linhasObs.push("Outros itens do pedido: "+outros.map(function(i){ return i.descricao+(i.qtd!=null?" ("+fmtNum(i.qtd)+" "+i.un+")":""); }).join("; "));
+  if(obsUteis) linhasObs.push("Obs. do pedido: "+obsUteis);
+  if(dados.parcelas.length) linhasObs.push("Pagamento: "+dados.parcelas.map(function(p){
+    return (p.forma||"—")+" "+(p.valor!=null?fmtBRL(p.valor):"")+(p.vencimento?" venc. "+p.vencimento:"")+(p.obs?" ("+p.obs+")":"");
+  }).join(" · "));
+  const contato = [dados.vendedor ? "Vendedor: "+dados.vendedor : "", dados.cliente.fone ? "Fone cliente: "+dados.cliente.fone : ""].filter(Boolean).join(" · ");
+  if(contato) linhasObs.push(contato);
+  if(dados.cliente.endereco) linhasObs.push("Endereço: "+dados.cliente.endereco+(dados.cliente.cidade?" — "+dados.cliente.cidade+"/"+dados.cliente.uf:""));
+  if(linhasObs.length) pdf.observacoes = linhasObs.join("\n");
+
+  /* Sempre ficam para o usuário decidir. */
+  pend.push("dataProg", "situacaoId");
+  return {pdf:pdf, sug:sug, pend:pend, avisos:avisos, info:info};
+}
+
+/* Pedido com mais de um item "de produção" (em metros/telha): o usuário escolhe qual vira este lançamento. */
+function escolherItemEImportar(dados){
+  const prod = dados.itens.filter(function(i){ return /^(MT|M|ML|MTS|M2|M²)$/.test(i.un) || /TELHA/.test(impNorm(i.descricao)); });
+  dados.__itensProducao = prod.length;
+  const cands = prod.length ? prod : dados.itens;
+  if(cands.length<=1){ abrirPedidoImportado(dados, cands[0]||null); return; }
+  window.__importPedidoDados = dados;
+  const html =
+  '<div class="modal-overlay" onmousedown="if(event.target===this) closeModal()">'+
+    '<div class="modal-card" style="max-width:640px">'+
+      '<div class="modal-header"><h3>Pedido '+escapeHtml(dados.numero||"")+' — escolha o item</h3><button type="button" class="icon-btn" onclick="closeModal()">'+icon("x",16)+'</button></div>'+
+      '<p style="font-size:12.5px;color:'+COLORS.textMuted+';margin:0 0 12px;line-height:1.5">Este pedido tem '+cands.length+' itens de produção. Cada lançamento é um item — escolha qual importar agora (depois é só importar o PDF de novo para lançar os outros).</p>'+
+      '<div style="display:flex;flex-direction:column;gap:8px">'+
+        cands.map(function(it, i){
+          const idx = dados.itens.indexOf(it);
+          return '<label style="display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border:1px solid var(--steel-border);border-radius:8px;cursor:pointer;font-size:13px">'+
+            '<input type="radio" name="imp-item" value="'+idx+'" '+(i===0?"checked":"")+' style="margin-top:3px;accent-color:'+COLORS.brand+'"/>'+
+            '<span style="flex:1"><strong>'+escapeHtml(it.descricao||"(sem descrição)")+'</strong>'+
+            (it.complemento?'<br><span style="color:'+COLORS.textMuted+';font-size:12px">'+escapeHtml(it.complemento)+'</span>':'')+
+            '<br><span style="font-family:\'IBM Plex Mono\',monospace;font-size:12px">'+fmtNum(it.qtd)+' '+escapeHtml(it.un)+' · '+fmtBRL(it.total)+'</span></span></label>';
+        }).join("")+
+      '</div>'+
+      '<div class="modal-actions"><button type="button" class="btn btn-ghost" onclick="closeModal()">Cancelar</button>'+
+      '<button type="button" class="btn btn-primary" onclick="confirmarItemImportado()">Importar item</button></div>'+
+    '</div>'+
+  '</div>';
+  document.getElementById("modal-root").innerHTML = html;
+}
+function confirmarItemImportado(){
+  const dados = window.__importPedidoDados; if(!dados) return;
+  const sel = document.querySelector('input[name="imp-item"]:checked');
+  const item = dados.itens[sel ? Number(sel.value) : 0];
+  window.__importPedidoDados = null;
+  abrirPedidoImportado(dados, item);
+}
+
+/* Abre o "Novo Lançamento de Pedido", preenche e destaca os campos. */
+function abrirPedidoImportado(dados, item){
+  const r = montarImportacaoPedido(dados, item);
+  openPedidoModal("new");
+  const form = document.getElementById("pedido-form");
+  if(!form) return;
+  const rotulos = {tipo:"Tipo", op:"OP", dataEntrega:"Data de Entrega", cliente:"Cliente", dataVenda:"Data da Venda", dataProg:"Data Prog.",
+    situacaoId:"Situação", cumeeira:"Cumeeira/Acab.", material:"Material", observacoes:"Observações", corSupId:"Cor Sup.", corInfId:"Cor Inf.",
+    metragem:"Metragem", epsId:"EPS", cidadeId:"Cidade", regional:"Regional", equipamentoId:"Equipamento", valorVenda:"Valor da Venda",
+    temPintura:"Pintura", temColagem:"Colagem", retirada:"Cliente retira"};
+  const feitos = {pdf:[], sug:[]};
+  const destacar = function(el, cor, dica){
+    if(!el) return;
+    const alvo = el.type==="checkbox" ? el.parentNode : el;
+    alvo.style.boxShadow = "0 0 0 2px "+cor+"55"; if(el.type!=="checkbox") alvo.style.borderColor = cor;
+    alvo.style.borderRadius = alvo.style.borderRadius || "6px";
+    if(dica) alvo.title = dica;
+    const limpar = function(){ if(el.type==="checkbox" || String(el.value||"").trim()){ alvo.style.boxShadow = ""; alvo.style.borderColor = ""; } };
+    el.addEventListener("change", limpar); el.addEventListener("input", limpar);
+  };
+  const aplicar = function(nome, valor, cor, grupo){
+    const el = form.elements[nome]; if(!el) return false;
+    if(el.type==="checkbox"){ el.checked = !!valor; if(!valor) return false; }
+    else if(el.tagName==="SELECT"){
+      if(!Array.from(el.options).some(function(o){ return o.value===String(valor); })) return false;
+      el.value = String(valor);
+    } else el.value = valor==null ? "" : String(valor);
+    destacar(el, cor, grupo==="pdf" ? "Preenchido a partir do PDF" : "Sugestão automática — confira");
+    feitos[grupo].push(rotulos[nome]||nome);
+    return true;
+  };
+  Object.keys(r.pdf).forEach(function(k){ aplicar(k, r.pdf[k], IMPORT_COR_PDF, "pdf"); });
+  Object.keys(r.sug).forEach(function(k){ if(!aplicar(k, r.sug[k], IMPORT_COR_SUG, "sug") && r.pend.indexOf(k)<0 && typeof r.sug[k]!=="boolean") r.pend.push(k); });
+  const pend = [];
+  r.pend.forEach(function(k){
+    const el = form.elements[k]; if(!el || String(el.value||"").trim()) return;
+    destacar(el, IMPORT_COR_PEND, "Falta preencher");
+    if(pend.indexOf(rotulos[k]||k)<0) pend.push(rotulos[k]||k);
+  });
+  if(typeof updateWeekdayPreview==="function") updateWeekdayPreview();
+  if(typeof updateStockPreview==="function") updateStockPreview();
+  const taObs = form.elements["observacoes"];
+  if(taObs && taObs.value) taObs.rows = Math.min(8, taObs.value.split("\n").length + 1);
+
+  const chip = function(txt, cor){ return '<span style="display:inline-block;padding:2px 8px;margin:2px 4px 2px 0;border-radius:999px;font-size:11.5px;font-weight:600;background:'+cor+'1a;color:'+cor+';border:1px solid '+cor+'55">'+escapeHtml(txt)+'</span>'; };
+  const grupoHtml = function(titulo, lista, cor){ return lista.length ? '<div style="margin-top:6px"><span style="font-size:11.5px;font-weight:700;color:'+cor+';margin-right:6px">'+titulo+'</span>'+lista.map(function(t){ return chip(t, cor); }).join("")+'</div>' : ''; };
+  const textoItem = item ? (item.descricao+(item.complemento?" — "+item.complemento:"")) : "";
+  const banner =
+    '<div id="import-pdf-banner" style="grid-column:1/-1;margin-bottom:14px;padding:12px 14px;border:1px solid var(--steel-border);border-left:4px solid '+IMPORT_COR_PDF+';border-radius:8px;background:'+COLORS.bg+'">'+
+      '<div style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:700">'+icon("fileText",15,IMPORT_COR_PDF)+
+        ' Importado do PDF'+(dados.numero?' — Pedido '+escapeHtml(dados.numero):'')+(dados.cliente.nome?' · '+escapeHtml(dados.cliente.nome):'')+
+        '<span style="margin-left:auto;font-weight:400;font-size:11px;color:'+COLORS.textMuted+'">'+escapeHtml(dados.arquivo||"")+'</span></div>'+
+      '<div style="font-size:11.5px;color:'+COLORS.textMuted+';margin-top:4px">Confira os campos, complete o que está em vermelho e clique em <strong>Salvar Pedido</strong>. Nada foi salvo ainda.</div>'+
+      grupoHtml("Do PDF:", feitos.pdf, IMPORT_COR_PDF)+
+      grupoHtml("Sugerido (confira):", feitos.sug, IMPORT_COR_SUG)+
+      grupoHtml("Falta preencher:", pend, IMPORT_COR_PEND)+
+      (r.avisos.length ? '<div style="margin-top:8px;font-size:12px;color:'+IMPORT_COR_SUG+';line-height:1.5">'+r.avisos.map(function(a){ return "⚠ "+escapeHtml(a); }).join("<br>")+'</div>' : '')+
+      (r.info.length ? '<div style="margin-top:6px;font-size:12px;color:'+IMPORT_COR_PDF+';line-height:1.5">'+r.info.map(function(a){ return "✓ "+escapeHtml(a); }).join("<br>")+'</div>' : '')+
+      (textoItem ? '<details style="margin-top:8px;font-size:12px"><summary style="cursor:pointer;color:'+COLORS.textMuted+'">Texto do item no PDF</summary><div style="margin-top:6px;font-family:\'IBM Plex Mono\',monospace;font-size:11.5px;line-height:1.5;white-space:pre-wrap">'+escapeHtml(textoItem)+'</div></details>' : '')+
+    '</div>';
+  form.insertAdjacentHTML("afterbegin", banner);
+  const card = form.closest(".modal-card"); if(card) card.scrollTop = 0;
+  showToast(r.avisos.length ? "info" : "success", "PDF importado — confira e finalize o lançamento.");
+}
+
 /* Salva o pedido e, em seguida, os campos que moram em app_config. Usada tanto na inclusão
    quanto na edição (a edição passa pela aprovação quando o usuário é restrito). */
 async function salvarPedidoComExtras(id, data, extras){
@@ -7128,6 +7754,7 @@ function renderPedidosScreen(){
       '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">'+pedidosSortControlHtml()+
       '<button class="btn btn-ghost" onclick="setScreen(\'pedidosCancelados\')">'+icon("xCircle",14)+' Pedidos Cancelados</button>'+
       '<button class="btn" onclick="gerarPdfLancamentos()" title="Baixa um PDF só com o cabeçalho e os pedidos que estão na lista (na ordem atual)">'+icon("printer",14)+' Gerar PDF</button>'+
+      '<button class="btn" onclick="abrirImportarPedidoPdf()" title="Lê o PDF do pedido de venda (Bling) e abre o Novo Pedido já preenchido para você conferir e salvar">'+icon("upload",14)+' Importar PDF</button>'+
       '<button class="btn btn-primary" onclick="openPedidoModal(\'new\')">'+icon("plus",14)+' Novo Pedido</button></div>')+
     lancIndicadoresHtml(pedidos.length, totalAtivos, metragemAtiva, aguardando, estoqueBaixo)+
     lancToolbarHtml()+

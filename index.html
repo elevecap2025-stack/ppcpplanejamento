@@ -930,6 +930,10 @@ const DEFAULT_CONFIG_VALUES = {
   /* Valor da Venda por pedido (R$) — mapa {id: número} em app_config, mesmo padrão da Data da
      Venda (não depende de coluna nova na tabela pedidos). Abastece os gráficos do Perfilar em R$. */
   pedidos_valor_venda: {},
+  /* Frete por pedido (R$) — mapa {id: número} em app_config, mesmo padrão do Valor da Venda. */
+  pedidos_frete: {},
+  /* Índice dos recortes do PDF do pedido {id: {op, em, w, h, arquivo}}; a imagem fica em pedido_recorte_<id>. */
+  pedidos_recorte: {},
   /* Item: data real de conclusão de cada etapa (perfilar/pintura/colagem), guardada por
      pedido — {id: {perfilar:"aaaa-mm-dd", pintura:"...", colagem:"..."}}. É o que permite o
      velocímetro e o gráfico de Acompanhamento da Produção usarem a data em que o trabalho foi
@@ -1698,6 +1702,11 @@ function valorVendaDoPedido(p){
   const v = p && STATE.pedidosValorVenda ? STATE.pedidosValorVenda[p.id] : undefined;
   return (v===undefined || v===null || v==="" || isNaN(Number(v))) ? null : Number(v);
 }
+/* Frete (R$) do pedido — null quando não foi preenchido. */
+function freteDoPedido(p){
+  const v = p && STATE.pedidosFrete ? STATE.pedidosFrete[p.id] : undefined;
+  return (v===undefined || v===null || v==="" || isNaN(Number(v))) ? null : Number(v);
+}
 function dataBaseLeadTime(p){ return dataVendaDoPedido(p) || (p ? (p.dataProg||"") : ""); }
 /* ---- Data real de conclusão de etapa (perfilar/pintura/colagem) ----
    Gravada no momento em que a etapa é marcada como concluída (ver registrarDataConclusaoEtapa,
@@ -2164,6 +2173,10 @@ const STATE = {
   pedidosDataVenda:{},
   /* {id: número} — valor da venda (R$) por pedido. */
   pedidosValorVenda:{},
+  /* {id: número} — frete (R$) por pedido. */
+  pedidosFrete:{},
+  /* {id: {op, em, w, h, arquivo}} — pedidos que têm o recorte do PDF anexado. */
+  pedidosRecorte:{},
   /* Item: {id: {perfilar:"aaaa-mm-dd", pintura:"...", colagem:"..."}} — datas reais de
      conclusão de cada etapa, ver dataConclusaoEtapa()/registrarDataConclusaoEtapa(). */
   pedidosDatasConclusao:{},
@@ -2309,6 +2322,10 @@ async function loadAllData(){
   STATE.pedidosCola = (pedidosColaCfg && typeof pedidosColaCfg==="object") ? pedidosColaCfg : {};
   const pedidosValorVenda = await configGet("pedidos_valor_venda");
   STATE.pedidosValorVenda = (pedidosValorVenda && typeof pedidosValorVenda==="object") ? pedidosValorVenda : {};
+  const pedidosFrete = await configGet("pedidos_frete");
+  STATE.pedidosFrete = (pedidosFrete && typeof pedidosFrete==="object") ? pedidosFrete : {};
+  const pedidosRecorte = await configGet("pedidos_recorte");
+  STATE.pedidosRecorte = (pedidosRecorte && typeof pedidosRecorte==="object") ? pedidosRecorte : {};
   const [materiaisInativos, pendenciasEntrega, motivosFaltaMaterial, pessoasErroEntrega, materiaisInativosInfo, materiaisOcultos] = await Promise.all([
     configGet("materiais_inativos"), configGet("pendencias_entrega"), configGet("motivos_falta_material"), configGet("pessoas_erro_entrega"),
     configGet("materiais_inativos_info"), configGet("materiais_ocultos"),
@@ -4984,6 +5001,8 @@ async function deletePedido(id){
   if(STATE.pedidosRetiradaIds.indexOf(id)!==-1) await syncRetiradaAposSalvar(id, false);
   if(STATE.pedidosDataVenda[id]) await syncDataVendaAposSalvar(id, "");
   if(STATE.pedidosValorVenda && (id in STATE.pedidosValorVenda)) await syncValorVendaAposSalvar(id, "");
+  if(STATE.pedidosFrete && (id in STATE.pedidosFrete)) await syncFreteAposSalvar(id, "");
+  if(STATE.pedidosRecorte && STATE.pedidosRecorte[id]) await removerRecortePedido(id);
   if(STATE.pedidosDatasConclusao[id]){
     const atualStore = (await configGet("pedidos_datas_conclusao")) || {};
     if(atualStore[id]){
@@ -5474,8 +5493,11 @@ function openPedidoModal(mode, id){
             STATE.equipamentos.map(e=>'<option value="'+e.id+'" '+(equipamentoInfAtual===e.id?"selected":"")+'>'+escapeHtml(e.nome)+'</option>').join("")+
             '</select><div style="margin-top:6px;font-size:10.5px;color:'+COLORS.textMuted+';line-height:1.4">Só preencha se a Cor Inf. for perfilada em outra máquina. Aí aparecem dois cronômetros na Prog. Perfiladeira.</div></div>'+
           '<div><label class="field-label">Valor da Venda (R$)</label>'+
-            '<input class="field-input" type="number" step="0.01" min="0" name="valorVenda" placeholder="0,00" value="'+(valorVendaDoPedido(p)!==null?valorVendaDoPedido(p):"")+'"/>'+
-            '<div style="margin-top:6px;font-size:10.5px;color:'+COLORS.textMuted+';line-height:1.4">Valor total do pedido. Abastece os gráficos do Perfilar em R$ (Acompanhamento da Produção).</div></div>'+
+            '<input class="field-input" type="number" step="0.01" min="0" name="valorVenda" placeholder="0,00" value="'+(valorVendaDoPedido(p)!==null?valorVendaDoPedido(p):"")+'" oninput="atualizarTotalComFrete()"/>'+
+            '<div style="margin-top:6px;font-size:10.5px;color:'+COLORS.textMuted+';line-height:1.4">Valor dos produtos (sem o frete). Abastece os gráficos do Perfilar em R$ (Acompanhamento da Produção).</div></div>'+
+          '<div><label class="field-label">Frete (R$)</label>'+
+            '<input class="field-input" type="number" step="0.01" min="0" name="frete" placeholder="0,00" value="'+(freteDoPedido(p)!==null?freteDoPedido(p):"")+'" oninput="atualizarTotalComFrete()"/>'+
+            '<div id="f-total-com-frete" style="margin-top:6px;font-size:10.5px;color:'+COLORS.textMuted+';line-height:1.4">'+totalComFreteTxt(valorVendaDoPedido(p), freteDoPedido(p))+'</div></div>'+
 
           '<div style="grid-column:1/-1;border-top:1px solid var(--steel-border);padding-top:14px">'+
             '<label class="field-label">Fluxo de Produção — etapas adicionais após Perfilar</label>'+
@@ -5522,6 +5544,8 @@ async function submitPedidoForm(event, mode, id){
   const dataVendaValor = (data.dataVenda||"").trim();
   const valorVendaTxt = String(data.valorVenda==null?"":data.valorVenda).trim().replace(",",".");
   if(valorVendaTxt!=="" && (isNaN(Number(valorVendaTxt)) || Number(valorVendaTxt)<0)){ showToast("error","Valor da Venda inválido."); return false; }
+  const freteTxt = String(data.frete==null?"":data.frete).trim().replace(",",".");
+  if(freteTxt!=="" && (isNaN(Number(freteTxt)) || Number(freteTxt)<0)){ showToast("error","Frete inválido."); return false; }
   const equipamentoInfValor = (data.equipamentoInf||"").trim();
   const observacoesValor = (data.observacoes||"").trim();
   const regionalValor = (data.regional||"").trim();
@@ -5540,7 +5564,7 @@ async function submitPedidoForm(event, mode, id){
      consumo é baixado do estoque real duas vezes, mesmo aparecendo só um lançamento. */
   const submitBtn = event.target.querySelector('button[type="submit"]');
   if(submitBtn) submitBtn.disabled = true;
-  const extras = {retirada:retiradaMarcada, dataVenda:dataVendaValor, valorVenda:valorVendaTxt, equipamentoInf:equipamentoInfValor,
+  const extras = {retirada:retiradaMarcada, dataVenda:dataVendaValor, valorVenda:valorVendaTxt, frete:freteTxt, recorte:(mode==="new" && event.target.__recorteImport) || null, equipamentoInf:equipamentoInfValor,
     observacoes:observacoesValor, regional:regionalValor, conclusao:valoresConclusao};
   const salvo = mode==="edit"
     ? await salvarEdicaoPedidoCompleta(id, data, extras)
@@ -5549,6 +5573,8 @@ async function submitPedidoForm(event, mode, id){
   if(salvo===false) return false;
   closeModal();
   renderScreen();
+  /* Lançamento em lote (Importar PDF): abre o próximo pedido da fila. */
+  if(typeof filaImportAposSalvar==="function") filaImportAposSalvar(event.target);
   return false;
 }
 /* ============================== IMPORTAR PEDIDO DE VENDA (PDF do Bling) ==============================
@@ -5580,47 +5606,89 @@ function carregarPdfJsImport(){
   return carregarPdfJsImport.__p;
 }
 
-/* Abre o seletor de arquivo. Chamado pelo botão da tela Lançamentos e pelo botão do modal. */
+/* Abre o seletor de arquivo (aceita vários PDFs de uma vez). Chamado pelo botão da tela
+   Lançamentos e pelo botão do modal. */
 function abrirImportarPedidoPdf(){
   const inp = document.createElement("input");
-  inp.type = "file"; inp.accept = "application/pdf,.pdf"; inp.style.display = "none";
+  inp.type = "file"; inp.accept = "application/pdf,.pdf"; inp.multiple = true; inp.style.display = "none";
   inp.onchange = function(){
-    const file = inp.files && inp.files[0];
+    const files = Array.from(inp.files||[]);
     if(inp.parentNode) inp.parentNode.removeChild(inp);
-    if(file) importarPedidoPdf(file);
+    if(files.length) importarPedidosPdf(files);
   };
   document.body.appendChild(inp);
   inp.click();
 }
 
-async function importarPedidoPdf(file){
-  if(importarPedidoPdf.__ocupado) return;
-  if(!/\.pdf$/i.test(file.name||"") && file.type!=="application/pdf"){ showToast("error","Escolha um arquivo PDF do pedido de venda."); return; }
-  importarPedidoPdf.__ocupado = true;
-  showToast("info","Lendo o PDF "+(file.name||"")+"…");
+/* Lê um ou mais PDFs. Um PDF pode ter vários pedidos (um por página, ou mais páginas por
+   pedido): cada título "Pedido 12345" no topo de uma página começa um pedido novo. */
+async function importarPedidosPdf(files){
+  if(importarPedidosPdf.__ocupado) return;
+  files = (files||[]).filter(function(f){ return /\.pdf$/i.test(f.name||"") || f.type==="application/pdf"; });
+  if(!files.length){ showToast("error","Escolha arquivo(s) PDF de pedido de venda."); return; }
+  importarPedidosPdf.__ocupado = true;
+  /* Começar uma importação nova encerra um lote que estivesse aberto. */
+  if(window.__filaImport && window.__filaImport.ativo) filaImportEncerrar(true);
+  showToast("info","Lendo "+(files.length===1 ? "o PDF "+files[0].name : files.length+" PDFs")+"…");
+  const pedidos = [], falhas = [];
   try{
     const lib = await carregarPdfJsImport();
-    const buf = await file.arrayBuffer();
-    const doc = await lib.getDocument({data:new Uint8Array(buf)}).promise;
-    const paginas = [];
-    for(let n=1;n<=doc.numPages;n++){
-      const pg = await doc.getPage(n);
-      const tc = await pg.getTextContent();
-      paginas.push(tokensDaPaginaPdf(tc.items));
+    for(const file of files){
+      try{
+        const buf = await file.arrayBuffer();
+        const doc = await lib.getDocument({data:new Uint8Array(buf)}).promise;
+        const paginas = [];
+        for(let n=1;n<=doc.numPages;n++){
+          const pg = await doc.getPage(n);
+          const tc = await pg.getTextContent();
+          const toksPg = tokensDaPaginaPdf(tc.items); toksPg.__pg = n;
+          paginas.push(toksPg);
+        }
+        let achou = 0;
+        for(const grupo of separarPedidosPdf(paginas)){
+          const dados = parsePedidoBlingPdf(grupo);
+          if(!dados.itens.length && !dados.numero && !dados.cliente.nome) continue;
+          dados.arquivo = file.name||"";
+          /* Recorte (título até antes de "Parcelas") — anexado ao pedido quando ele for salvo. */
+          try{ dados.recorte = await gerarRecortePdf(doc, grupo); }catch(errRec){ console.warn("[Recorte]", errRec); dados.recorte = null; }
+          pedidos.push(dados); achou++;
+        }
+        if(!achou) falhas.push(file.name);
+      }catch(errArq){ console.error("[Importar PDF]", file.name, errArq); falhas.push(file.name); }
     }
-    const dados = parsePedidoBlingPdf(paginas);
-    if(!dados.itens.length && !dados.numero && !dados.cliente.nome){
-      showToast("error","Não reconheci este PDF como um pedido de venda do Bling. Confira o arquivo.");
-      return;
-    }
-    dados.arquivo = file.name||"";
-    escolherItemEImportar(dados);
   }catch(err){
     console.error("[Importar PDF]", err);
-    showToast("error", /pdf\.js/.test(err && err.message || "") ? "Não foi possível carregar o leitor de PDF — verifique sua conexão e tente de novo." : "Não foi possível ler este PDF: "+(err && err.message ? err.message : "erro desconhecido"));
-  }finally{
-    importarPedidoPdf.__ocupado = false;
+    showToast("error", "Não foi possível carregar o leitor de PDF — verifique sua conexão e tente de novo.");
+    importarPedidosPdf.__ocupado = false;
+    return;
   }
+  importarPedidosPdf.__ocupado = false;
+  if(!pedidos.length){ showToast("error","Não reconheci "+(falhas.length>1?"estes PDFs":"este PDF")+" como pedido de venda do Bling. Confira o arquivo."); return; }
+  const linhas = [];
+  pedidos.forEach(function(d){
+    const cands = itensCandidatos(d);
+    d.__itensProducao = cands.length;
+    (cands.length ? cands : [null]).forEach(function(it){ linhas.push({dados:d, item:it}); });
+  });
+  if(linhas.length===1 && !falhas.length){ abrirPedidoImportado(linhas[0].dados, linhas[0].item); return; }
+  abrirSelecaoImportacao(linhas, falhas);
+}
+/* Compatibilidade: importação de um único arquivo. */
+function importarPedidoPdf(file){ return importarPedidosPdf([file]); }
+
+function separarPedidosPdf(paginas){
+  const grupos = [];
+  (paginas||[]).forEach(function(toks){
+    const temTitulo = toks.some(function(t){ return /^Pedido\s+(de\s+venda\s+)?(n[º°o.]*\s*)?\d+$/i.test(t.str); });
+    if(temTitulo || !grupos.length) grupos.push([toks]); else grupos[grupos.length-1].push(toks);
+  });
+  return grupos;
+}
+/* Itens que viram lançamento: os em metros (ou telhas). Se o pedido não tiver nenhum
+   (ex.: tapume em peças), todos os itens entram. */
+function itensCandidatos(d){
+  const prod = d.itens.filter(function(i){ return /^(MT|M|ML|MTS|M2|M²)$/.test(i.un) || /TELHA/.test(impNorm(i.descricao)); });
+  return prod.length ? prod : d.itens.slice();
 }
 
 function tokensDaPaginaPdf(items){
@@ -5729,7 +5797,7 @@ function impJuntarLinhas(linhas, vocab){
 function parsePedidoBlingPdf(paginas){
   const vocab = impVocab();
   const p1 = paginas[0] || [];
-  const out = {numero:"", dataVenda:"", dataPrevista:"", cliente:{nome:"",doc:"",ie:"",endereco:"",cep:"",cidade:"",uf:"",fone:""},
+  const out = {numero:"", dataVenda:"", dataPrevista:"", cliente:{nome:"",fantasia:"",doc:"",ie:"",endereco:"",cep:"",cidade:"",uf:"",fone:""},
     vendedor:"", loja:"", itens:[], totalProdutos:null, totalPedido:null, totais:{}, parcelas:[], observacoes:""};
 
   /* Número do pedido: título "Pedido 20305" ou o valor ao lado de "Número do pedido". */
@@ -5751,15 +5819,18 @@ function parsePedidoBlingPdf(paginas){
     const limX = rotNum ? rotNum.x - 4 : (rotData ? rotData.x - 4 : 9999);
     const limY = rotVend ? rotVend.y + 2 : rotCli.y - 90;
     const ls = impLinhas(p1.filter(function(t){ return t.y < rotCli.y - 2 && t.y > limY && t.x < limX; }));
-    const end = [];
+    const end = []; let antesDoc = true;
     ls.forEach(function(L, i){
       const s = L.str;
       if(i===0){ out.cliente.nome = s.replace(/[,;]\s*$/,""); return; }
+      if(/^(CNPJ|CPF|IE)\b/i.test(s)) antesDoc = false;
+      if(antesDoc && i===1){ out.cliente.fantasia = s.replace(/[,;]\s*$/,""); return; }
       let m;
       if((m = s.match(/(CNPJ|CPF)\s*:?\s*([\d./\-]+)/i))) out.cliente.doc = m[1].toUpperCase()+" "+m[2];
       if((m = s.match(/\bIE\s*:?\s*([\dA-Z./\-]+)/i)) && !/^(CNPJ|CPF)/i.test(s)) out.cliente.ie = m[1];
       if((m = s.match(/Fone\s*:?\s*(.+)$/i))){ out.cliente.fone = m[1].trim(); return; }
       if((m = s.match(/^(\d{5}-?\d{3})\s*-\s*(.+?)\s*,\s*([A-Z]{2})\s*$/i))){ out.cliente.cep = m[1]; out.cliente.cidade = m[2].trim(); out.cliente.uf = m[3].toUpperCase(); return; }
+      if((m = s.match(/^(.+?)\s*,\s*([A-Z]{2})\s*,\s*(\d{5}-?\d{3})\s*$/i))){ out.cliente.cidade = m[1].trim(); out.cliente.uf = m[2].toUpperCase(); out.cliente.cep = m[3]; return; }
       if(/^(CNPJ|CPF|IE)\b/i.test(s)) return;
       end.push(s);
     });
@@ -5779,32 +5850,35 @@ function parsePedidoBlingPdf(paginas){
      linha "âncora" com unidade + quantidade + valor unitário + total; o texto da coluna
      de descrição é distribuído entre as âncoras (o Bling centraliza a linha da tabela). */
   paginas.forEach(function(toks){
-    const un = toks.find(function(t){ return impNorm(t.str)==="UN." || impNorm(t.str)==="UN"; });
+    const un = toks.find(function(t){ return impNorm(t.str)==="UN."; }) || toks.find(function(t){ return impNorm(t.str)==="UN"; });
     const qtd = un && toks.find(function(t){ return /^QTD\.?$|^QUANTIDADE$/.test(impNorm(t.str)) && impMesmaLinha(t, un, 6); });
     if(!un || !qtd) return;
-    const cabec = toks.filter(function(t){ return Math.abs(t.y-un.y) <= 10 && /^(IMAGEM|CODIGO|PRODUTO|UN\.?|LOCALIZACAO|QTD\.?|VALOR UNITARIO|TOTAL|DESCRICAO)/.test(impNorm(t.str)); });
+    const cabec = toks.filter(function(t){ return Math.abs(t.y-un.y) <= 10 && /^(IMAGEM|CODIGO|PRODUTO|UN\.?$|LOCALIZACAO|QTD\.?$|VALOR|UNITARIO|TOTAL|DESCRICAO)/.test(impNorm(t.str)); });
     const rotDesc = toks.find(function(t){ return /^(CODIGO E DESCRICAO|DESCRICAO|PRODUTO)/.test(impNorm(t.str)) && Math.abs(t.y-un.y) <= 10; });
+    const rotCod = toks.find(function(t){ return impNorm(t.str)==="CODIGO" && Math.abs(t.y-un.y) <= 10; });
     const rotLoc = toks.find(function(t){ return /^LOCALIZACAO/.test(impNorm(t.str)) && impMesmaLinha(t, un, 6); });
     const descX = rotDesc ? rotDesc.x : un.x - 110;
+    const colNum = un.x - 24; /* unidade e números podem começar um pouco antes do rótulo "Un." */
+    const descFim = rotCod && rotCod.x > descX ? rotCod.x - 4 : colNum;
     const topo = Math.min.apply(null, cabec.map(function(t){ return t.y; })) - 1;
-    const fimRot = toks.filter(function(t){ return t.y < topo && /^(N[°º] DE ITENS|TOTAL DE PRODUTOS|TOTAL DO PEDIDO|PARCELAS|OBSERVACOES)$/.test(impNorm(t.str)); });
+    const fimRot = toks.filter(function(t){ return t.y < topo && /^(N[°º] DE ITENS|TOTAL DE PRODUTOS|TOTAL DO PEDIDO|FRETE|PARCELAS|OBSERVACOES)$/.test(impNorm(t.str)); });
     const fundo = fimRot.length ? Math.max.apply(null, fimRot.map(function(t){ return t.y; })) + 1 : -1;
     const tab = toks.filter(function(t){ return t.y < topo && t.y > fundo; });
-    const ancoras = tab.filter(function(t){
-      return t.x >= un.x - 4 && t.x <= un.x + 14 && /^[A-Za-z0-9²]{1,5}$/.test(t.str) && !IMP_RE_DINHEIRO.test(t.str);
-    }).map(function(u){
-      const lin = tab.filter(function(t){ return impMesmaLinha(t, u) && t.x > u.x; }).sort(function(a,b){ return a.x-b.x; });
-      const nums = lin.filter(function(t){ return IMP_RE_DINHEIRO.test(t.str) || /^\d+$/.test(t.str); });
-      if(!nums.length) return null;
-      const loc = lin.filter(function(t){ return nums.indexOf(t)<0 && (!rotLoc || t.x >= rotLoc.x - 4); }).map(function(t){ return t.str; }).join(" ");
-      return {un:u.str.toUpperCase(), y:u.y, h:u.h,
+    const ancoras = impLinhas(tab.filter(function(t){ return t.x >= colNum; })).map(function(L){
+      const nums = L.toks.filter(function(t){ return IMP_RE_DINHEIRO.test(t.str) || /^\d+$/.test(t.str); });
+      if(nums.length < 2) return null;
+      const u = L.toks.find(function(t){ return nums.indexOf(t)<0 && t.x < qtd.x - 2 && /^[A-Za-zÀ-ÿ0-9²]{1,5}$/.test(t.str); });
+      if(!u) return null;
+      const loc = L.toks.filter(function(t){ return nums.indexOf(t)<0 && t!==u && (!rotLoc || t.x >= rotLoc.x - 4); }).map(function(t){ return t.str; }).join(" ");
+      const cod = rotCod ? tab.filter(function(t){ return t.x >= rotCod.x - 6 && t.x < colNum && Math.abs(t.y - u.y) <= 6; }).map(function(t){ return t.str; }).join(" ") : "";
+      return {un:impNorm(u.str), y:u.y, h:u.h, codigo:cod,
         total: impNum(nums[nums.length-1].str),
-        unitario: nums.length>=2 ? impNum(nums[nums.length-2].str) : null,
-        qtd: nums.length>=3 ? impNum(nums[nums.length-3].str) : (nums.length===1 ? null : impNum(nums[0].str)),
+        unitario: impNum(nums[nums.length-2].str),
+        qtd: nums.length>=3 ? impNum(nums[nums.length-3].str) : null,
         localizacao: loc};
     }).filter(Boolean).sort(function(a,b){ return b.y-a.y; });
     if(!ancoras.length) return;
-    const linhasDesc = impLinhas(tab.filter(function(t){ return t.x >= descX - 6 && t.x < un.x - 4; }));
+    const linhasDesc = impLinhas(tab.filter(function(t){ return t.x >= descX - 6 && t.x < descFim; }));
     /* Distribui as linhas entre as âncoras: o bloco do item k é simétrico em torno da âncora. */
     const grupos = ancoras.map(function(){ return []; });
     let k = 0, topoK = null;
@@ -5820,7 +5894,7 @@ function parsePedidoBlingPdf(paginas){
     ancoras.forEach(function(a, i){
       const ls = grupos[i];
       const hMax = ls.length ? Math.max.apply(null, ls.map(function(l){ return l.h; })) : 0;
-      const nome = [], compl = []; let codigo = "";
+      const nome = [], compl = []; let codigo = a.codigo || "";
       ls.forEach(function(L){
         if(L.x > descX + 12 && !/\s/.test(L.str) && /^[A-Za-z0-9][A-Za-z0-9\-./]{2,}$/.test(L.str) && !codigo){ codigo = L.str; return; }
         if(hMax && L.h < hMax - 0.6) compl.push(L); else if(compl.length) compl.push(L); else nome.push(L);
@@ -5864,7 +5938,10 @@ function parsePedidoBlingPdf(paginas){
   const obsLinhas = [];
   paginas.forEach(function(toks, pi){
     const rot = toks.find(function(t){ return impNorm(t.str)==="OBSERVACOES"; });
-    if(rot){ impLinhas(toks.filter(function(t){ return t.y < rot.y - 2; })).forEach(function(L){ obsLinhas.push(L.str); }); }
+    if(rot || obsLinhas.length){
+      const ls = impLinhas(toks.filter(function(t){ return !rot || t.y < rot.y - 2; }));
+      for(const L of ls){ if(/^RECEBEMOS DE\b|^DATA DE RECEBIMENTO/.test(impNorm(L.str))) break; obsLinhas.push(L.str); }
+    }
   });
   out.observacoes = obsLinhas.join("\n");
   return out;
@@ -5934,7 +6011,9 @@ function montarImportacaoPedido(dados, item){
   }
   if(dados.cliente.nome){
     const chave = impChaveCliente(dados.cliente.nome);
-    const existente = uniqueClientNames().find(function(n){ return impChaveCliente(n)===chave; });
+    const chaveF = dados.cliente.fantasia ? impChaveCliente(dados.cliente.fantasia) : "";
+    const existente = uniqueClientNames().find(function(n){ return impChaveCliente(n)===chave; })
+      || (chaveF ? uniqueClientNames().find(function(n){ return impChaveCliente(n)===chaveF; }) : null);
     pdf.cliente = existente || dados.cliente.nome;
     if(existente && existente!==dados.cliente.nome) info.push("Cliente reconhecido no cadastro como “"+existente+"”.");
   }
@@ -5942,9 +6021,18 @@ function montarImportacaoPedido(dados, item){
   if(dados.dataPrevista) pdf.dataEntrega = dados.dataPrevista;
   if(nomeItem) pdf.material = nomeItem;
   if(item && item.qtd!=null && /^(MT|M|ML|MTS|M2|M²)$/.test(item.un)) pdf.metragem = item.qtd;
-  else if(item && item.qtd!=null){ sug.metragem = item.qtd; avisos.push("O item está em "+item.un+" (não em metros) — confira a Metragem."); }
-  const valor = (dados.__itensProducao<=1 && dados.totalPedido!=null) ? dados.totalPedido : (item ? item.total : null);
+  else if(item && item.qtd!=null){
+    /* Item em peças/unidades: se a descrição traz o comprimento ("2,00 METROS"), sugere qtd × comprimento. */
+    const mc = impNorm(nomeItem).match(/(\d+(?:[.,]\d+)?)\s*(?:METROS?|MTS?|M)\b/);
+    const comp = mc ? Number(mc[1].replace(",",".")) : 0;
+    if(comp>0){ sug.metragem = Math.round(item.qtd*comp*100)/100; avisos.push("Item em "+item.un+": metragem sugerida "+fmtNum(item.qtd)+" × "+fmtNum(comp)+" m = "+fmtNum(sug.metragem)+" m — confira."); }
+    else { sug.metragem = item.qtd; avisos.push("O item está em "+item.un+" (não em metros) — confira a Metragem."); }
+  }
+  /* Valor da Venda = produtos (sem frete). Com mais de um item de produção no pedido, só o do item. */
+  const frete = dados.totais && dados.totais["FRETE"]!=null ? dados.totais["FRETE"] : (dados.totais && dados.totais["VALOR DO FRETE"]!=null ? dados.totais["VALOR DO FRETE"] : null);
+  const valor = dados.__itensProducao<=1 ? (dados.totalProdutos!=null ? dados.totalProdutos : (dados.totalPedido!=null ? dados.totalPedido : (item ? item.total : null))) : (item ? item.total : null);
   if(valor!=null) pdf.valorVenda = valor.toFixed(2);
+  if(frete) pdf.frete = frete.toFixed(2);
 
   /* Medidas de corte do complemento (ex.: "04 UN X 4,10 MT 02 UN X 3,70 MT") — conferidas com a metragem. */
   const medidas = []; let somaMed = 0;
@@ -6063,7 +6151,7 @@ function montarImportacaoPedido(dados, item){
   if(dados.parcelas.length) linhasObs.push("Pagamento: "+dados.parcelas.map(function(p){
     return (p.forma||"—")+" "+(p.valor!=null?fmtBRL(p.valor):"")+(p.vencimento?" venc. "+p.vencimento:"")+(p.obs?" ("+p.obs+")":"");
   }).join(" · "));
-  const contato = [dados.vendedor ? "Vendedor: "+dados.vendedor : "", dados.cliente.fone ? "Fone cliente: "+dados.cliente.fone : ""].filter(Boolean).join(" · ");
+  const contato = [dados.cliente.fantasia ? "Fantasia: "+dados.cliente.fantasia : "", dados.vendedor ? "Vendedor: "+dados.vendedor : "", dados.cliente.fone ? "Fone cliente: "+dados.cliente.fone : ""].filter(Boolean).join(" · ");
   if(contato) linhasObs.push(contato);
   if(dados.cliente.endereco) linhasObs.push("Endereço: "+dados.cliente.endereco+(dados.cliente.cidade?" — "+dados.cliente.cidade+"/"+dados.cliente.uf:""));
   if(linhasObs.length) pdf.observacoes = linhasObs.join("\n");
@@ -6071,42 +6159,6 @@ function montarImportacaoPedido(dados, item){
   /* Sempre ficam para o usuário decidir. */
   pend.push("dataProg", "situacaoId");
   return {pdf:pdf, sug:sug, pend:pend, avisos:avisos, info:info};
-}
-
-/* Pedido com mais de um item "de produção" (em metros/telha): o usuário escolhe qual vira este lançamento. */
-function escolherItemEImportar(dados){
-  const prod = dados.itens.filter(function(i){ return /^(MT|M|ML|MTS|M2|M²)$/.test(i.un) || /TELHA/.test(impNorm(i.descricao)); });
-  dados.__itensProducao = prod.length;
-  const cands = prod.length ? prod : dados.itens;
-  if(cands.length<=1){ abrirPedidoImportado(dados, cands[0]||null); return; }
-  window.__importPedidoDados = dados;
-  const html =
-  '<div class="modal-overlay" onmousedown="if(event.target===this) closeModal()">'+
-    '<div class="modal-card" style="max-width:640px">'+
-      '<div class="modal-header"><h3>Pedido '+escapeHtml(dados.numero||"")+' — escolha o item</h3><button type="button" class="icon-btn" onclick="closeModal()">'+icon("x",16)+'</button></div>'+
-      '<p style="font-size:12.5px;color:'+COLORS.textMuted+';margin:0 0 12px;line-height:1.5">Este pedido tem '+cands.length+' itens de produção. Cada lançamento é um item — escolha qual importar agora (depois é só importar o PDF de novo para lançar os outros).</p>'+
-      '<div style="display:flex;flex-direction:column;gap:8px">'+
-        cands.map(function(it, i){
-          const idx = dados.itens.indexOf(it);
-          return '<label style="display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border:1px solid var(--steel-border);border-radius:8px;cursor:pointer;font-size:13px">'+
-            '<input type="radio" name="imp-item" value="'+idx+'" '+(i===0?"checked":"")+' style="margin-top:3px;accent-color:'+COLORS.brand+'"/>'+
-            '<span style="flex:1"><strong>'+escapeHtml(it.descricao||"(sem descrição)")+'</strong>'+
-            (it.complemento?'<br><span style="color:'+COLORS.textMuted+';font-size:12px">'+escapeHtml(it.complemento)+'</span>':'')+
-            '<br><span style="font-family:\'IBM Plex Mono\',monospace;font-size:12px">'+fmtNum(it.qtd)+' '+escapeHtml(it.un)+' · '+fmtBRL(it.total)+'</span></span></label>';
-        }).join("")+
-      '</div>'+
-      '<div class="modal-actions"><button type="button" class="btn btn-ghost" onclick="closeModal()">Cancelar</button>'+
-      '<button type="button" class="btn btn-primary" onclick="confirmarItemImportado()">Importar item</button></div>'+
-    '</div>'+
-  '</div>';
-  document.getElementById("modal-root").innerHTML = html;
-}
-function confirmarItemImportado(){
-  const dados = window.__importPedidoDados; if(!dados) return;
-  const sel = document.querySelector('input[name="imp-item"]:checked');
-  const item = dados.itens[sel ? Number(sel.value) : 0];
-  window.__importPedidoDados = null;
-  abrirPedidoImportado(dados, item);
 }
 
 /* Abre o "Novo Lançamento de Pedido", preenche e destaca os campos. */
@@ -6117,7 +6169,7 @@ function abrirPedidoImportado(dados, item){
   if(!form) return;
   const rotulos = {tipo:"Tipo", op:"OP", dataEntrega:"Data de Entrega", cliente:"Cliente", dataVenda:"Data da Venda", dataProg:"Data Prog.",
     situacaoId:"Situação", cumeeira:"Cumeeira/Acab.", material:"Material", observacoes:"Observações", corSupId:"Cor Sup.", corInfId:"Cor Inf.",
-    metragem:"Metragem", epsId:"EPS", cidadeId:"Cidade", regional:"Regional", equipamentoId:"Equipamento", valorVenda:"Valor da Venda",
+    metragem:"Metragem", epsId:"EPS", cidadeId:"Cidade", regional:"Regional", equipamentoId:"Equipamento", valorVenda:"Valor da Venda", frete:"Frete",
     temPintura:"Pintura", temColagem:"Colagem", retirada:"Cliente retira"};
   const feitos = {pdf:[], sug:[]};
   const destacar = function(el, cor, dica){
@@ -6150,6 +6202,7 @@ function abrirPedidoImportado(dados, item){
   });
   if(typeof updateWeekdayPreview==="function") updateWeekdayPreview();
   if(typeof updateStockPreview==="function") updateStockPreview();
+  if(typeof atualizarTotalComFrete==="function") atualizarTotalComFrete();
   const taObs = form.elements["observacoes"];
   if(taObs && taObs.value) taObs.rows = Math.min(8, taObs.value.split("\n").length + 1);
 
@@ -6166,12 +6219,497 @@ function abrirPedidoImportado(dados, item){
       grupoHtml("Sugerido (confira):", feitos.sug, IMPORT_COR_SUG)+
       grupoHtml("Falta preencher:", pend, IMPORT_COR_PEND)+
       (r.avisos.length ? '<div style="margin-top:8px;font-size:12px;color:'+IMPORT_COR_SUG+';line-height:1.5">'+r.avisos.map(function(a){ return "⚠ "+escapeHtml(a); }).join("<br>")+'</div>' : '')+
-      (r.info.length ? '<div style="margin-top:6px;font-size:12px;color:'+IMPORT_COR_PDF+';line-height:1.5">'+r.info.map(function(a){ return "✓ "+escapeHtml(a); }).join("<br>")+'</div>' : '')+
+      ((r.info.length || dados.recorte) ? '<div style="margin-top:6px;font-size:12px;color:'+IMPORT_COR_PDF+';line-height:1.5">'+r.info.concat(dados.recorte ? ["O recorte do PDF (cliente e itens, sem parcelas/observações) será anexado ao salvar — ícone de documento na linha do pedido."] : []).map(function(a){ return "✓ "+escapeHtml(a); }).join("<br>")+'</div>' : '')+
       (textoItem ? '<details style="margin-top:8px;font-size:12px"><summary style="cursor:pointer;color:'+COLORS.textMuted+'">Texto do item no PDF</summary><div style="margin-top:6px;font-family:\'IBM Plex Mono\',monospace;font-size:11.5px;line-height:1.5;white-space:pre-wrap">'+escapeHtml(textoItem)+'</div></details>' : '')+
     '</div>';
-  form.insertAdjacentHTML("afterbegin", banner);
+  form.__recorteImport = dados.recorte ? {rec:dados.recorte, op:dados.numero||"", arquivo:dados.arquivo||""} : null;
+  form.insertAdjacentHTML("afterbegin", filaImportBannerHtml()+banner);
+  if(window.__filaImport && window.__filaImport.ativo) filaImportPrepararModal(form);
   const card = form.closest(".modal-card"); if(card) card.scrollTop = 0;
-  showToast(r.avisos.length ? "info" : "success", "PDF importado — confira e finalize o lançamento.");
+  showToast(r.avisos.length ? "info" : "success", window.__filaImport && window.__filaImport.ativo
+    ? "Pedido "+(window.__filaImport.pos+1)+" de "+window.__filaImport.itens.length+" — confira e salve."
+    : "PDF importado — confira e finalize o lançamento.");
+}
+
+
+
+/* ============================== LANÇAMENTO EM LOTE ==============================
+   Quando o(s) PDF(s) trazem mais de um pedido (ou um pedido com vários itens de produção),
+   abre primeiro uma tela para selecionar o que será lançado. Depois os pedidos selecionados
+   abrem em sequência no "Novo Lançamento de Pedido": ao salvar um, abre o próximo. */
+function abrirSelecaoImportacao(linhas, falhas){
+  window.__importSelecao = linhas;
+  const pedidos = STATE.pedidos||[];
+  const jaLancado = function(d){ return d.numero && pedidos.some(function(p){ return String(p.op||"").trim()===d.numero; }); };
+  const nPed = new Set(linhas.map(function(l){ return l.dados; })).size;
+  const linhasHtml = linhas.map(function(l, i){
+    const d = l.dados, it = l.item, dup = jaLancado(d);
+    const multi = d.__itensProducao > 1;
+    return '<tr style="border-bottom:1px solid var(--steel-border)'+(dup?';opacity:.75':'')+'">'+
+      '<td style="padding:8px 6px;text-align:center"><input type="checkbox" class="imp-sel" value="'+i+'" '+(dup?'':'checked')+' onchange="atualizarContagemSelecaoImport()" style="width:16px;height:16px;accent-color:'+COLORS.brand+'"/></td>'+
+      '<td style="padding:8px 6px;font-family:\'IBM Plex Mono\',monospace;font-weight:700;white-space:nowrap">'+escapeHtml(d.numero||"—")+
+        (multi?'<div style="font-size:10.5px;font-weight:400;color:'+COLORS.textMuted+'">item '+(d.itens.indexOf(it)+1)+'</div>':'')+'</td>'+
+      '<td style="padding:8px 6px">'+escapeHtml(d.cliente.nome||"—")+'<div style="font-size:11px;color:'+COLORS.textMuted+'">'+escapeHtml([d.cliente.cidade, d.cliente.uf].filter(Boolean).join("/"))+'</div></td>'+
+      '<td style="padding:8px 6px;font-size:12px;max-width:260px">'+escapeHtml(it ? it.descricao : "(sem itens)")+'</td>'+
+      '<td style="padding:8px 6px;text-align:right;white-space:nowrap;font-family:\'IBM Plex Mono\',monospace">'+(it && it.qtd!=null ? fmtNum(it.qtd)+' '+escapeHtml(it.un) : '—')+'</td>'+
+      '<td style="padding:8px 6px;text-align:right;white-space:nowrap">'+fmtBRL(multi ? (it?it.total:0) : (d.totalProdutos!=null?d.totalProdutos:d.totalPedido))+'</td>'+
+      '<td style="padding:8px 6px;white-space:nowrap">'+(d.dataPrevista ? fmtDateBR(d.dataPrevista) : '—')+'</td>'+
+      '<td style="padding:8px 6px">'+(dup ? '<span style="font-size:11px;font-weight:700;color:'+IMPORT_COR_SUG+'">⚠ OP já lançada</span>' : '')+'</td>'+
+    '</tr>';
+  }).join("");
+  const html =
+  '<div class="modal-overlay">'+
+    '<div class="modal-card" style="max-width:980px">'+
+      '<div class="modal-header"><h3>Importar pedidos do PDF</h3><button type="button" class="icon-btn" onclick="closeModal()">'+icon("x",16)+'</button></div>'+
+      '<p style="font-size:12.5px;color:'+COLORS.textMuted+';margin:0 0 12px;line-height:1.5">Encontrei <strong>'+nPed+' pedido'+(nPed===1?'':'s')+'</strong>'+(linhas.length!==nPed?' ('+linhas.length+' itens de produção)':'')+
+        '. Marque os que vão ser lançados agora — cada um abre em sequência no Novo Pedido já preenchido: você confere, completa e salva, e o próximo abre sozinho.</p>'+
+      (falhas && falhas.length ? '<div style="font-size:12px;color:'+IMPORT_COR_PEND+';margin:-4px 0 10px">Não consegui ler: '+escapeHtml(falhas.join(", "))+'</div>' : '')+
+      (function(){
+        const semPdf = Array.from(new Set(linhas.map(function(l){ return l.dados; }))).filter(function(d){
+          return d.recorte && d.numero && pedidos.some(function(p){ return String(p.op||"").trim()===d.numero && !pedidoTemRecorte(p); });
+        });
+        return semPdf.length ? '<div style="display:flex;align-items:center;gap:10px;margin:-2px 0 10px;font-size:12px;color:'+COLORS.textMuted+'">'+
+          '<span>'+semPdf.length+' pedido'+(semPdf.length===1?' já lançado está':'s já lançados estão')+' sem o PDF anexado ('+escapeHtml(semPdf.map(function(d){ return d.numero; }).join(", "))+').</span>'+
+          '<button type="button" class="btn btn-ghost" id="imp-anexar-lancados" style="padding:4px 10px;font-size:12px" onclick="anexarRecortesJaLancados()">'+icon("fileText",13)+' Anexar PDF a eles</button></div>' : '';
+      })()+
+      '<div style="overflow:auto;border:1px solid var(--steel-border);border-radius:8px">'+
+      '<table style="width:100%;border-collapse:collapse;font-size:13px">'+
+        '<thead><tr style="background:'+COLORS.bg+';text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:.03em;color:'+COLORS.textMuted+'">'+
+          '<th style="padding:8px 6px;text-align:center"><input type="checkbox" id="imp-sel-todos" onchange="marcarTodosSelecaoImport(this.checked)" style="width:16px;height:16px;accent-color:'+COLORS.brand+'" title="Marcar/desmarcar todos"/></th>'+
+          '<th style="padding:8px 6px">Pedido</th><th style="padding:8px 6px">Cliente</th><th style="padding:8px 6px">Item</th>'+
+          '<th style="padding:8px 6px;text-align:right">Qtd.</th><th style="padding:8px 6px;text-align:right">Valor</th><th style="padding:8px 6px">Entrega</th><th style="padding:8px 6px"></th>'+
+        '</tr></thead><tbody>'+linhasHtml+'</tbody></table></div>'+
+      '<div class="modal-actions" style="align-items:center"><span id="imp-sel-contagem" style="margin-right:auto;font-size:12.5px;color:'+COLORS.textMuted+'"></span>'+
+        '<button type="button" class="btn btn-ghost" onclick="closeModal()">Cancelar</button>'+
+        '<button type="button" class="btn btn-primary" id="imp-sel-iniciar" onclick="iniciarLancamentoSelecionados()">'+icon("play",14)+' Iniciar lançamento</button></div>'+
+    '</div>'+
+  '</div>';
+  document.getElementById("modal-root").innerHTML = html;
+  atualizarContagemSelecaoImport();
+}
+function marcarTodosSelecaoImport(v){
+  document.querySelectorAll(".imp-sel").forEach(function(c){ c.checked = v; });
+  atualizarContagemSelecaoImport();
+}
+function atualizarContagemSelecaoImport(){
+  const cs = Array.from(document.querySelectorAll(".imp-sel"));
+  const n = cs.filter(function(c){ return c.checked; }).length;
+  const el = document.getElementById("imp-sel-contagem"); if(el) el.textContent = n+" de "+cs.length+" selecionado"+(cs.length===1?"":"s");
+  const todos = document.getElementById("imp-sel-todos"); if(todos){ todos.checked = n===cs.length && n>0; todos.indeterminate = n>0 && n<cs.length; }
+  const btn = document.getElementById("imp-sel-iniciar"); if(btn){ btn.disabled = n===0; btn.innerHTML = icon("play",14)+" Iniciar lançamento"+(n?" ("+n+")":""); }
+}
+function iniciarLancamentoSelecionados(){
+  const linhas = window.__importSelecao||[];
+  const sel = Array.from(document.querySelectorAll(".imp-sel")).filter(function(c){ return c.checked; }).map(function(c){ return linhas[Number(c.value)]; });
+  if(!sel.length){ showToast("error","Selecione pelo menos um pedido."); return; }
+  window.__importSelecao = null;
+  iniciarFilaImport(sel);
+}
+function iniciarFilaImport(lista){
+  window.__filaImport = {ativo:true, pos:-1, itens:lista.map(function(l){ return {dados:l.dados, item:l.item, status:""}; })};
+  filaImportProximo();
+}
+function filaImportProximo(statusAtual){
+  const f = window.__filaImport; if(!f || !f.ativo) return;
+  if(f.pos>=0 && statusAtual && !f.itens[f.pos].status) f.itens[f.pos].status = statusAtual;
+  f.pos++;
+  if(f.pos >= f.itens.length){ f.ativo = false; closeModal(); mostrarResumoFilaImport(); return; }
+  const e = f.itens[f.pos];
+  abrirPedidoImportado(e.dados, e.item);
+}
+/* Chamado pelo submitPedidoForm depois que o pedido foi salvo. */
+function filaImportAposSalvar(form){
+  const f = window.__filaImport;
+  if(!f || !f.ativo || !form || form.dataset.filaImport!=="1") return;
+  setTimeout(function(){ filaImportProximo("salvo"); }, 250);
+}
+function filaImportPular(){ filaImportProximo("pulado"); }
+function filaImportEncerrar(silencioso){
+  const f = window.__filaImport; if(!f) return;
+  f.itens.forEach(function(e, i){ if(!e.status && i>=f.pos) e.status = "nao"; });
+  f.ativo = false;
+  closeModal();
+  if(!silencioso) mostrarResumoFilaImport();
+}
+function filaImportPerguntarSair(){
+  const box = document.getElementById("fila-import-sair");
+  if(box) box.style.display = box.style.display==="none" ? "flex" : "none";
+}
+function filaImportBannerHtml(){
+  const f = window.__filaImport;
+  if(!f || !f.ativo) return "";
+  const total = f.itens.length, atual = f.pos+1;
+  const salvos = f.itens.filter(function(e){ return e.status==="salvo"; }).length;
+  const prox = f.itens[f.pos+1];
+  const pontos = f.itens.map(function(e, i){
+    const cor = i===f.pos ? COLORS.brand : (e.status==="salvo" ? IMPORT_COR_PDF : (e.status ? IMPORT_COR_SUG : "var(--steel-border)"));
+    return '<span title="'+escapeAttr((e.dados.numero||"")+" "+(e.dados.cliente.nome||""))+'" style="flex:1;height:5px;border-radius:3px;background:'+cor+'"></span>';
+  }).join("");
+  return '<div id="fila-import-bar" style="margin-bottom:10px;padding:10px 14px;border:1px solid '+COLORS.brand+'55;border-radius:8px;background:'+COLORS.brand+'10">'+
+    '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">'+
+      '<strong style="font-size:13px;color:'+COLORS.brand+'">Lançamento em lote — pedido '+atual+' de '+total+'</strong>'+
+      '<span style="font-size:11.5px;color:'+COLORS.textMuted+'">'+salvos+' salvo'+(salvos===1?'':'s')+(prox?' · próximo: '+escapeHtml((prox.dados.numero||"")+" "+(prox.dados.cliente.nome||"")):' · este é o último')+'</span>'+
+      '<span style="margin-left:auto;display:flex;gap:6px">'+
+        '<button type="button" class="btn btn-ghost" style="padding:4px 10px;font-size:12px" onclick="filaImportPular()">Pular este</button>'+
+        '<button type="button" class="btn btn-ghost" style="padding:4px 10px;font-size:12px;color:'+COLORS.red+'" onclick="filaImportEncerrar()">Encerrar lote</button>'+
+      '</span>'+
+    '</div>'+
+    '<div style="display:flex;gap:3px;margin-top:8px">'+pontos+'</div>'+
+    '<div id="fila-import-sair" style="display:none;margin-top:10px;padding:10px;border-radius:6px;background:'+COLORS.red+'12;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px">'+
+      '<span style="margin-right:auto">Este pedido ainda não foi salvo. O que deseja fazer?</span>'+
+      '<button type="button" class="btn btn-ghost" style="padding:4px 10px;font-size:12px" onclick="filaImportPerguntarSair()">Continuar editando</button>'+
+      '<button type="button" class="btn btn-ghost" style="padding:4px 10px;font-size:12px" onclick="filaImportPular()">Pular e abrir o próximo</button>'+
+      '<button type="button" class="btn btn-ghost" style="padding:4px 10px;font-size:12px;color:'+COLORS.red+'" onclick="filaImportEncerrar()">Encerrar lote</button>'+
+    '</div>'+
+  '</div>';
+}
+/* No lote: fechar (X, Cancelar, clique fora) não descarta o pedido sem perguntar; o botão
+   de salvar mostra que o próximo abre em seguida. */
+function filaImportPrepararModal(form){
+  const f = window.__filaImport;
+  form.dataset.filaImport = "1";
+  const overlay = form.closest(".modal-overlay"); if(overlay) overlay.onmousedown = null;
+  const card = form.closest(".modal-card");
+  if(card){
+    const x = card.querySelector(".modal-header .icon-btn"); if(x) x.setAttribute("onclick","filaImportPerguntarSair()");
+    const imp = Array.from(card.querySelectorAll(".modal-header .btn")).find(function(b){ return /Importar PDF/.test(b.textContent); }); if(imp) imp.style.display = "none";
+  }
+  const cancelar = form.querySelector('.modal-actions .btn-ghost'); if(cancelar) cancelar.setAttribute("onclick","filaImportPerguntarSair()");
+  const salvar = form.querySelector('.modal-actions button[type="submit"]');
+  if(salvar && f.pos < f.itens.length-1) salvar.textContent = "Salvar e abrir o próximo ("+(f.pos+2)+"/"+f.itens.length+")";
+  else if(salvar) salvar.textContent = "Salvar e concluir lote";
+}
+function mostrarResumoFilaImport(){
+  const f = window.__filaImport; if(!f) return;
+  const rot = {salvo:["Salvo", IMPORT_COR_PDF], pulado:["Pulado", IMPORT_COR_SUG], nao:["Não lançado", COLORS.textMuted]};
+  const salvos = f.itens.filter(function(e){ return e.status==="salvo"; }).length;
+  const pend = f.itens.filter(function(e){ return e.status!=="salvo"; });
+  window.__filaImportPendentes = pend.map(function(e){ return {dados:e.dados, item:e.item}; });
+  const html =
+  '<div class="modal-overlay" onmousedown="if(event.target===this) closeModal()">'+
+    '<div class="modal-card" style="max-width:640px">'+
+      '<div class="modal-header"><h3>Lote concluído — '+salvos+' de '+f.itens.length+' lançado'+(f.itens.length===1?'':'s')+'</h3><button type="button" class="icon-btn" onclick="closeModal()">'+icon("x",16)+'</button></div>'+
+      '<div style="display:flex;flex-direction:column;gap:6px">'+
+        f.itens.map(function(e){
+          const r = rot[e.status] || rot.nao;
+          return '<div style="display:flex;align-items:center;gap:10px;padding:8px 10px;border:1px solid var(--steel-border);border-radius:8px;font-size:13px">'+
+            '<span style="font-family:\'IBM Plex Mono\',monospace;font-weight:700">'+escapeHtml(e.dados.numero||"—")+'</span>'+
+            '<span style="flex:1">'+escapeHtml(e.dados.cliente.nome||"")+'<span style="color:'+COLORS.textMuted+';font-size:11.5px"> · '+escapeHtml(e.item?e.item.descricao:"")+'</span></span>'+
+            '<span style="font-size:11.5px;font-weight:700;color:'+r[1]+'">'+r[0]+'</span></div>';
+        }).join("")+
+      '</div>'+
+      '<div class="modal-actions">'+
+        (pend.length ? '<button type="button" class="btn btn-ghost" onclick="iniciarFilaImport(window.__filaImportPendentes)">'+(pend.length===1?'Lançar o pendente':'Lançar os '+pend.length+' pendentes')+'</button>' : '')+
+        '<button type="button" class="btn btn-primary" onclick="closeModal()">Fechar</button></div>'+
+    '</div>'+
+  '</div>';
+  document.getElementById("modal-root").innerHTML = html;
+}
+
+/* ============================== RECORTE DO PDF DO PEDIDO ==============================
+   Ao importar o PDF do Bling, guarda uma imagem só da parte útil para a produção: do título
+   "Pedido N" até antes de "Parcelas" (cliente, datas, vendedor, itens e totais) — sem parcelas,
+   observações e canhoto. Fica no ícone de documento de cada pedido e pode ser impresso com
+   vários recortes por folha A4 (botão "Pedidos p/ imprimir" na Prog. Perfiladeira).
+   Armazenamento em app_config, mesmo padrão dos outros dados por pedido:
+     pedidos_recorte          → índice {id: {op, em, w, h, arquivo}} (carregado na abertura)
+     pedido_recorte_<id>      → {img: dataURL JPEG, w, h, op, arquivo, em} (carregado sob demanda) */
+const RECORTE_ESCALA = 2;
+function pedidoTemRecorte(p){ return !!(p && STATE.pedidosRecorte && STATE.pedidosRecorte[p.id]); }
+function recorteBtnHtml(p){
+  const tem = pedidoTemRecorte(p);
+  return '<button class="icon-btn" title="'+(tem ? 'Ver / imprimir o pedido (recorte do PDF)' : 'Sem PDF — clique para anexar o PDF do pedido')+'" style="'+(tem ? 'color:'+COLORS.brand : 'opacity:.4')+'" onclick="abrirRecortePedido(\''+p.id+'\')">'+icon("fileText",13)+'</button>';
+}
+
+/* Recorta as páginas de um pedido (grupo de páginas já lidas pelo importador). */
+async function gerarRecortePdf(doc, grupo){
+  const partes = [];
+  for(let i=0;i<grupo.length;i++){
+    const toks = grupo[i];
+    if(!toks.__pg) continue;
+    const pg = await doc.getPage(toks.__pg);
+    const vp = pg.getViewport({scale:RECORTE_ESCALA});
+    const tit = toks.find(function(t){ return /^Pedido\s+(de\s+venda\s+)?(n[º°o.]*\s*)?\d+$/i.test(t.str); });
+    const fim = toks.find(function(t){ return impNorm(t.str)==="PARCELAS"; })
+      || toks.find(function(t){ return impNorm(t.str)==="OBSERVACOES"; })
+      || toks.find(function(t){ return /^RECEBEMOS DE\b/.test(impNorm(t.str)); });
+    let y0 = 0, y1 = vp.height;
+    if(tit && i===0) y0 = Math.max(0, vp.convertToViewportPoint(0, tit.y + (tit.h||12))[1] - 10*RECORTE_ESCALA);
+    if(fim) y1 = Math.min(vp.height, vp.convertToViewportPoint(0, fim.y + (fim.h||8))[1] - 6*RECORTE_ESCALA);
+    if(y1 - y0 < 20) { if(fim) break; continue; }
+    const cv = document.createElement("canvas");
+    cv.width = Math.ceil(vp.width); cv.height = Math.ceil(vp.height);
+    const ctx = cv.getContext("2d");
+    ctx.fillStyle = "#fff"; ctx.fillRect(0,0,cv.width,cv.height);
+    await pg.render({canvasContext:ctx, viewport:vp}).promise;
+    partes.push({cv:cv, y0:Math.floor(y0), y1:Math.ceil(y1)});
+    if(fim) break;
+  }
+  if(!partes.length) return null;
+  const w = partes[0].cv.width;
+  const h = partes.reduce(function(s,p){ return s + (p.y1-p.y0); }, 0);
+  const out = document.createElement("canvas");
+  out.width = w; out.height = h;
+  const octx = out.getContext("2d");
+  octx.fillStyle = "#fff"; octx.fillRect(0,0,w,h);
+  let y = 0;
+  partes.forEach(function(p){ octx.drawImage(p.cv, 0, p.y0, p.cv.width, p.y1-p.y0, 0, y, p.cv.width, p.y1-p.y0); y += p.y1-p.y0; });
+  let img = out.toDataURL("image/jpeg", 0.82);
+  if(img.length > 900000) img = out.toDataURL("image/jpeg", 0.6);
+  return {img:img, w:w, h:h};
+}
+
+async function carregarRecorte(id){
+  STATE.__recorteCache = STATE.__recorteCache || {};
+  if(STATE.__recorteCache[id]) return STATE.__recorteCache[id];
+  const v = await configGet("pedido_recorte_"+id);
+  if(v && v.img) STATE.__recorteCache[id] = v;
+  return v && v.img ? v : null;
+}
+async function salvarRecortePedido(id, rec, op, arquivo){
+  if(!id || !rec || !rec.img) return false;
+  const reg = {img:rec.img, w:rec.w, h:rec.h, op:op||"", arquivo:arquivo||"", em:todayStr()};
+  const ok = await configSet("pedido_recorte_"+id, reg);
+  if(!ok) return false;
+  const idx = Object.assign({}, (await configGet("pedidos_recorte")) || {});
+  idx[id] = {op:reg.op, em:reg.em, w:reg.w, h:reg.h, arquivo:reg.arquivo};
+  const ok2 = await configSet("pedidos_recorte", idx);
+  if(ok2) STATE.pedidosRecorte = idx;
+  STATE.__recorteCache = STATE.__recorteCache || {};
+  STATE.__recorteCache[id] = reg;
+  return ok2;
+}
+async function removerRecortePedido(id){
+  const idx = Object.assign({}, (await configGet("pedidos_recorte")) || {});
+  if(id in idx){ delete idx[id]; const ok = await configSet("pedidos_recorte", idx); if(ok) STATE.pedidosRecorte = idx; }
+  try{ await sb.from("app_config").delete().eq("key", "pedido_recorte_"+id); }catch(e){}
+  if(STATE.__recorteCache) delete STATE.__recorteCache[id];
+}
+
+/* ---- Ícone da linha: ver / imprimir / anexar ---- */
+async function abrirRecortePedido(id){
+  const p = STATE.pedidos.find(function(x){ return x.id===id; });
+  if(!p) return;
+  const titulo = 'Pedido '+escapeHtml(p.op||"—")+' · '+escapeHtml(p.cliente||"");
+  if(!pedidoTemRecorte(p)){
+    document.getElementById("modal-root").innerHTML =
+      '<div class="modal-overlay" onmousedown="if(event.target===this) closeModal()"><div class="modal-card" style="max-width:520px">'+
+        '<div class="modal-header"><h3>'+titulo+'</h3><button type="button" class="icon-btn" onclick="closeModal()">'+icon("x",16)+'</button></div>'+
+        '<p style="font-size:13px;line-height:1.55;margin:0">Este pedido ainda não tem o PDF anexado. Escolha o PDF do pedido de venda (Bling): o sistema guarda só a parte de cima — cliente, datas e itens, até antes das Parcelas.</p>'+
+        '<p style="font-size:11.5px;color:'+COLORS.textMuted+';margin:8px 0 0">Pode escolher um PDF com vários pedidos: os que tiverem OP igual a pedidos lançados sem PDF também são anexados.</p>'+
+        '<div class="modal-actions"><button type="button" class="btn btn-ghost" onclick="closeModal()">Fechar</button>'+
+        '<button type="button" class="btn btn-primary" onclick="anexarPdfAoPedido(\''+id+'\')">'+icon("upload",14)+' Escolher PDF</button></div>'+
+      '</div></div>';
+    return;
+  }
+  document.getElementById("modal-root").innerHTML =
+    '<div class="modal-overlay" onmousedown="if(event.target===this) closeModal()"><div class="modal-card" style="max-width:860px;width:96vw">'+
+      '<div class="modal-header"><h3>'+titulo+'</h3><button type="button" class="icon-btn" onclick="closeModal()">'+icon("x",16)+'</button></div>'+
+      '<div id="recorte-view" style="min-height:120px;display:flex;align-items:center;justify-content:center;color:'+COLORS.textMuted+';font-size:13px">Carregando…</div>'+
+    '</div></div>';
+  const rec = await carregarRecorte(id);
+  const box = document.getElementById("recorte-view");
+  if(!box) return;
+  if(!rec){ box.textContent = "Não foi possível carregar o recorte deste pedido."; return; }
+  const info = STATE.pedidosRecorte[id] || {};
+  box.outerHTML =
+    '<div style="border:1px solid var(--steel-border);border-radius:8px;overflow:auto;max-height:62vh;background:#fff"><img src="'+rec.img+'" alt="Recorte do pedido" style="display:block;width:100%;height:auto"/></div>'+
+    '<div style="font-size:11.5px;color:'+COLORS.textMuted+';margin-top:6px">'+(info.arquivo?escapeHtml(info.arquivo)+' · ':'')+'anexado em '+fmtDateBR(info.em||"")+'</div>'+
+    '<div class="modal-actions" style="justify-content:space-between;flex-wrap:wrap;gap:10px">'+
+      '<div style="display:flex;gap:8px;flex-wrap:wrap">'+
+        '<button type="button" class="btn btn-ghost" onclick="anexarPdfAoPedido(\''+id+'\')">'+icon("upload",14)+' Substituir PDF</button>'+
+        '<button type="button" class="btn btn-ghost" style="color:'+COLORS.red+'" onclick="confirmarRemoverRecorte(\''+id+'\')">'+icon("trash",14)+' Remover</button>'+
+      '</div>'+
+      '<div style="display:flex;gap:8px"><button type="button" class="btn btn-ghost" onclick="closeModal()">Fechar</button>'+
+      '<button type="button" class="btn btn-primary" onclick="gerarPdfRecortes([\''+id+'\'])">'+icon("printer",14)+' Imprimir</button></div>'+
+    '</div>';
+}
+async function confirmarRemoverRecorte(id){
+  const p = STATE.pedidos.find(function(x){ return x.id===id; });
+  if(!window.confirm("Remover o PDF anexado ao pedido "+(p&&p.op?p.op:"")+"?")) return;
+  await removerRecortePedido(id);
+  closeModal(); renderScreen();
+  showToast("success","PDF removido do pedido.");
+}
+function anexarPdfAoPedido(id){
+  const inp = document.createElement("input");
+  inp.type = "file"; inp.accept = "application/pdf,.pdf"; inp.multiple = true; inp.style.display = "none";
+  inp.onchange = function(){
+    const files = Array.from(inp.files||[]);
+    if(inp.parentNode) inp.parentNode.removeChild(inp);
+    if(files.length) processarAnexoPdf(id, files);
+  };
+  document.body.appendChild(inp);
+  inp.click();
+}
+/* Lê os PDFs e devolve [{dados, recorte}] por pedido encontrado. */
+async function lerPedidosComRecorte(files){
+  const lib = await carregarPdfJsImport();
+  const out = [];
+  for(const file of files){
+    try{
+      const doc = await lib.getDocument({data:new Uint8Array(await file.arrayBuffer())}).promise;
+      const paginas = [];
+      for(let n=1;n<=doc.numPages;n++){
+        const pg = await doc.getPage(n);
+        const toks = tokensDaPaginaPdf((await pg.getTextContent()).items);
+        toks.__pg = n; paginas.push(toks);
+      }
+      for(const grupo of separarPedidosPdf(paginas)){
+        const dados = parsePedidoBlingPdf(grupo);
+        dados.arquivo = file.name||"";
+        let rec = null;
+        try{ rec = await gerarRecortePdf(doc, grupo); }catch(e){ console.warn("[Recorte]", e); }
+        out.push({dados:dados, recorte:rec});
+      }
+    }catch(e){ console.error("[Recorte]", file.name, e); }
+  }
+  return out;
+}
+async function processarAnexoPdf(id, files){
+  const p = STATE.pedidos.find(function(x){ return x.id===id; });
+  if(!p) return;
+  showToast("info","Lendo o PDF…");
+  let lidos;
+  try{ lidos = await lerPedidosComRecorte(files); }
+  catch(e){ showToast("error","Não foi possível carregar o leitor de PDF — verifique sua conexão."); return; }
+  lidos = lidos.filter(function(l){ return l.recorte; });
+  if(!lidos.length){ showToast("error","Não consegui ler o pedido neste PDF."); return; }
+  const op = String(p.op||"").trim();
+  let alvo = op ? lidos.find(function(l){ return l.dados.numero===op; }) : null;
+  if(!alvo && lidos.length===1 && !op) alvo = lidos[0];
+  if(!alvo){
+    showToast("error","O PDF não tem o pedido OP "+(op||"—")+". Pedidos no arquivo: "+lidos.map(function(l){ return l.dados.numero||"?"; }).join(", ")+".");
+    return;
+  }
+  const salvar = comoInclusao("Anexar PDF ao pedido "+(op||""), salvarRecortePedido);
+  const ok = await salvar(id, alvo.recorte, alvo.dados.numero, alvo.dados.arquivo);
+  if(!ok){ showToast("error","Não foi possível anexar o PDF."); return; }
+  /* Outros pedidos do mesmo arquivo cuja OP bate com pedidos lançados sem PDF. */
+  const extras = [];
+  for(const l of lidos){
+    if(l===alvo || !l.dados.numero) continue;
+    const outros = STATE.pedidos.filter(function(x){ return String(x.op||"").trim()===l.dados.numero && !pedidoTemRecorte(x); });
+    for(const x of outros){ if(await salvar(x.id, l.recorte, l.dados.numero, l.dados.arquivo)) extras.push(l.dados.numero); }
+  }
+  /* Mesmo OP lançado em mais de um item (vários lançamentos do mesmo pedido). */
+  for(const x of STATE.pedidos.filter(function(x){ return x.id!==id && op && String(x.op||"").trim()===op && !pedidoTemRecorte(x); })){
+    if(await salvar(x.id, alvo.recorte, alvo.dados.numero, alvo.dados.arquivo)) extras.push(op);
+  }
+  renderScreen();
+  showToast("success","PDF anexado ao pedido "+(op||"")+(extras.length ? " e também a: "+Array.from(new Set(extras)).join(", ") : "")+".");
+  abrirRecortePedido(id);
+}
+
+/* ---- Impressão: vários recortes por folha A4 ---- */
+const RECORTE_PDF = {margem:8, gap:5, largura:194, alturaPag:297};
+function estimarFolhasRecortes(ids){
+  let folhas = ids.length ? 1 : 0, y = RECORTE_PDF.margem;
+  ids.forEach(function(id){
+    const i = STATE.pedidosRecorte[id] || {};
+    let h = i.w ? RECORTE_PDF.largura * (i.h/i.w) : 130;
+    h = Math.min(h, RECORTE_PDF.alturaPag - 2*RECORTE_PDF.margem);
+    if(y + h > RECORTE_PDF.alturaPag - RECORTE_PDF.margem && y > RECORTE_PDF.margem){ folhas++; y = RECORTE_PDF.margem; }
+    y += h + RECORTE_PDF.gap;
+  });
+  return folhas;
+}
+async function gerarPdfRecortes(ids){
+  if(!window.jspdf || !window.jspdf.jsPDF){ showToast("error","Biblioteca de PDF não carregou — verifique sua conexão e tente novamente."); return; }
+  if(!ids || !ids.length){ showToast("info","Nenhum pedido com PDF para imprimir."); return; }
+  showToast("info","Montando o PDF com "+ids.length+" pedido"+(ids.length===1?"":"s")+"…");
+  const recs = [];
+  for(const id of ids){ const r = await carregarRecorte(id); if(r) recs.push(r); }
+  if(!recs.length){ showToast("error","Não foi possível carregar os recortes."); return; }
+  const M = RECORTE_PDF;
+  const doc = new window.jspdf.jsPDF({orientation:"portrait", unit:"mm", format:"a4"});
+  let y = M.margem, folhas = 1;
+  recs.forEach(function(r, i){
+    let w = M.largura, h = w * (r.h/r.w);
+    const maxH = M.alturaPag - 2*M.margem;
+    if(h > maxH){ h = maxH; w = h * (r.w/r.h); }
+    if(y + h > M.alturaPag - M.margem && y > M.margem){
+      doc.addPage(); folhas++; y = M.margem;
+    } else if(i>0){
+      /* Linha de corte tracejada entre um pedido e outro na mesma folha. */
+      doc.setDrawColor(170); doc.setLineWidth(0.2);
+      if(doc.setLineDashPattern) doc.setLineDashPattern([2,2],0);
+      doc.line(M.margem, y - M.gap/2, 210 - M.margem, y - M.gap/2);
+      if(doc.setLineDashPattern) doc.setLineDashPattern([],0);
+    }
+    doc.addImage(r.img, "JPEG", (210 - w)/2, y, w, h);
+    y += h + M.gap;
+  });
+  try{ doc.setProperties({title:"Pedidos para produção"}); }catch(e){}
+  const url = URL.createObjectURL(doc.output("blob"));
+  const nome = "pedidos-"+todayStr()+".pdf";
+  document.getElementById("modal-root").innerHTML =
+    '<div class="modal-overlay" onmousedown="if(event.target===this) closeModal()"><div class="modal-card" style="max-width:1000px;width:96vw">'+
+      '<div class="modal-header"><h3>'+recs.length+' pedido'+(recs.length===1?'':'s')+' em '+folhas+' folha'+(folhas===1?'':'s')+'</h3><button type="button" class="icon-btn" onclick="closeModal()">'+icon("x",16)+'</button></div>'+
+      '<iframe src="'+url+'#view=FitH" title="Pré-visualização do PDF" style="width:100%;height:68vh;border:1px solid var(--steel-border);border-radius:8px;background:#fff"></iframe>'+
+      '<p style="font-size:11.5px;color:'+COLORS.textMuted+';margin:8px 0 0">Imprima pelo visualizador acima. Se a pré-visualização não aparecer (alguns celulares), use os botões abaixo.</p>'+
+      '<div class="modal-actions" style="justify-content:space-between;flex-wrap:wrap;gap:10px">'+
+        '<button type="button" class="btn btn-ghost" onclick="closeModal()">Fechar</button>'+
+        '<div style="display:flex;gap:10px;flex-wrap:wrap">'+
+          '<a class="btn" style="text-decoration:none" href="'+url+'" target="_blank" rel="noopener">'+icon("fileText",14)+' Abrir em nova aba</a>'+
+          '<a class="btn btn-primary" style="text-decoration:none" href="'+url+'" download="'+escapeAttr(nome)+'">'+icon("printer",14)+' Baixar PDF</a>'+
+        '</div>'+
+      '</div>'+
+    '</div></div>';
+}
+/* Prog. Perfiladeira: escolhe os pedidos da semana (dias visíveis, na ordem da tela) e imprime
+   os recortes juntos — vários por folha. */
+function abrirImpressaoRecortesStage(stage){
+  const lista = (window.__recorteListaStage && window.__recorteListaStage[stage]) || [];
+  if(!lista.length){ showToast("info","Nenhum pedido na tela."); return; }
+  const com = lista.filter(pedidoTemRecorte);
+  const linhas = lista.map(function(p){
+    const tem = pedidoTemRecorte(p);
+    return '<label style="display:flex;align-items:center;gap:10px;padding:7px 10px;border-bottom:1px solid var(--steel-border);font-size:13px;'+(tem?'cursor:pointer':'opacity:.5')+'">'+
+      '<input type="checkbox" class="rec-sel" value="'+p.id+'" '+(tem?'checked':'disabled')+' onchange="atualizarContagemRecortes()" style="width:15px;height:15px;accent-color:'+COLORS.brand+'"/>'+
+      '<span style="font-family:\'IBM Plex Mono\',monospace;font-size:12px;color:'+COLORS.textMuted+';width:82px">'+fmtDateBR(p.dataProg)+'</span>'+
+      '<span style="font-family:\'IBM Plex Mono\',monospace;font-weight:700;width:60px">'+escapeHtml(p.op||"—")+'</span>'+
+      '<span style="flex:1">'+escapeHtml(p.cliente||"")+'<span style="color:'+COLORS.textMuted+';font-size:11.5px"> · '+escapeHtml(p.material||"")+'</span></span>'+
+      (tem ? '' : '<span style="font-size:11px;color:'+COLORS.textMuted+'">sem PDF</span>')+
+    '</label>';
+  }).join("");
+  document.getElementById("modal-root").innerHTML =
+    '<div class="modal-overlay" onmousedown="if(event.target===this) closeModal()"><div class="modal-card" style="max-width:760px">'+
+      '<div class="modal-header"><h3>Pedidos para imprimir</h3><button type="button" class="icon-btn" onclick="closeModal()">'+icon("x",16)+'</button></div>'+
+      '<p style="font-size:12.5px;color:'+COLORS.textMuted+';margin:0 0 10px;line-height:1.5">Só a parte de cima de cada pedido (cliente e itens, sem parcelas e observações), vários por folha. '+
+        com.length+' de '+lista.length+' pedidos da tela têm o PDF anexado — os demais podem ser anexados pelo ícone '+icon("fileText",12)+' na linha do pedido.</p>'+
+      '<div style="border:1px solid var(--steel-border);border-radius:8px;max-height:52vh;overflow:auto">'+
+        '<label style="display:flex;align-items:center;gap:10px;padding:7px 10px;border-bottom:1px solid var(--steel-border);font-size:12px;font-weight:700;background:'+COLORS.bg+'">'+
+          '<input type="checkbox" id="rec-sel-todos" checked onchange="document.querySelectorAll(\'.rec-sel:not(:disabled)\').forEach(function(c){ c.checked = this.checked; }.bind(this)); atualizarContagemRecortes()" style="width:15px;height:15px;accent-color:'+COLORS.brand+'"/> Todos</label>'+
+        linhas+
+      '</div>'+
+      '<div class="modal-actions" style="align-items:center"><span id="rec-sel-contagem" style="margin-right:auto;font-size:12.5px;color:'+COLORS.textMuted+'"></span>'+
+        '<button type="button" class="btn btn-ghost" onclick="closeModal()">Cancelar</button>'+
+        '<button type="button" class="btn btn-primary" id="rec-sel-gerar" onclick="gerarPdfRecortes(Array.from(document.querySelectorAll(\'.rec-sel:checked\')).map(function(c){ return c.value; }))">'+icon("printer",14)+' Gerar PDF</button></div>'+
+    '</div></div>';
+  atualizarContagemRecortes();
+}
+function atualizarContagemRecortes(){
+  const ids = Array.from(document.querySelectorAll(".rec-sel:checked")).map(function(c){ return c.value; });
+  const el = document.getElementById("rec-sel-contagem");
+  if(el) el.textContent = ids.length ? ids.length+" pedido"+(ids.length===1?"":"s")+" → "+estimarFolhasRecortes(ids)+" folha"+(estimarFolhasRecortes(ids)===1?"":"s") : "Nenhum selecionado";
+  const btn = document.getElementById("rec-sel-gerar"); if(btn) btn.disabled = !ids.length;
+}
+/* Importar PDF: anexa o recorte a pedidos que já estavam lançados (OP igual) e ainda não têm PDF. */
+async function anexarRecortesJaLancados(){
+  const linhas = window.__importSelecao || [];
+  const feitos = new Set();
+  const salvar = comoInclusao("Anexar PDF a pedidos já lançados", salvarRecortePedido);
+  for(const l of linhas){
+    const d = l.dados;
+    if(!d.recorte || !d.numero || feitos.has(d)) continue;
+    feitos.add(d);
+    for(const x of STATE.pedidos.filter(function(x){ return String(x.op||"").trim()===d.numero && !pedidoTemRecorte(x); })){
+      await salvar(x.id, d.recorte, d.numero, d.arquivo);
+    }
+  }
+  const btn = document.getElementById("imp-anexar-lancados"); if(btn){ btn.disabled = true; btn.textContent = "PDF anexado aos pedidos já lançados ✓"; }
+  showToast("success","PDF anexado aos pedidos já lançados.");
 }
 
 /* Salva o pedido e, em seguida, os campos que moram em app_config. Usada tanto na inclusão
@@ -6184,6 +6722,8 @@ async function salvarPedidoComExtras(id, data, extras){
     await syncRetiradaAposSalvar(salvo.id, !!extras.retirada);
     await syncDataVendaAposSalvar(salvo.id, extras.dataVenda||"");
     if("valorVenda" in extras) await syncValorVendaAposSalvar(salvo.id, extras.valorVenda);
+    if("frete" in extras) await syncFreteAposSalvar(salvo.id, extras.frete);
+    if(extras.recorte && extras.recorte.rec) await salvarRecortePedido(salvo.id, extras.recorte.rec, extras.recorte.op, extras.recorte.arquivo);
     await syncEquipamentoInfAposSalvar(salvo.id, extras.equipamentoInf||"");
     await syncObservacaoAposSalvar(salvo.id, extras.observacoes||"");
     await syncRegionalAposSalvar(salvo.id, extras.regional||"");
@@ -6223,6 +6763,28 @@ async function syncValorVendaAposSalvar(id, novoTxt){
   if(novo!==null && !isNaN(novo)) novoStore[id] = novo; else delete novoStore[id];
   const ok = await configSet("pedidos_valor_venda", novoStore);
   if(ok) STATE.pedidosValorVenda = novoStore;
+}
+/* Frete também mora em app_config ({id: número}). "" apaga. Só grava se mudou. */
+async function syncFreteAposSalvar(id, novoTxt){
+  const novo = (novoTxt===undefined || novoTxt===null || String(novoTxt).trim()==="") ? null : Math.round(Number(novoTxt)*100)/100;
+  const atual = freteDoPedido({id:id});
+  if(atual===novo) return;
+  const atualStore = (await configGet("pedidos_frete")) || {};
+  const novoStore = Object.assign({}, atualStore);
+  if(novo!==null && !isNaN(novo)) novoStore[id] = novo; else delete novoStore[id];
+  const ok = await configSet("pedidos_frete", novoStore);
+  if(ok) STATE.pedidosFrete = novoStore;
+}
+/* Texto "Total do pedido" (produtos + frete) mostrado embaixo do campo Frete. */
+function totalComFreteTxt(venda, frete){
+  if(frete===null || frete===undefined || isNaN(frete) || frete===0) return "Frete cobrado do cliente. Fica fora do Valor da Venda.";
+  return "Total do pedido (venda + frete): <strong>"+fmtBRL(Number(venda||0)+Number(frete))+"</strong>";
+}
+function atualizarTotalComFrete(){
+  const form = document.getElementById("pedido-form"); const el = document.getElementById("f-total-com-frete");
+  if(!form || !el) return;
+  const num = function(n){ const t = String(form.elements[n] ? form.elements[n].value : "").trim().replace(",","."); return t==="" || isNaN(Number(t)) ? null : Number(t); };
+  el.innerHTML = totalComFreteTxt(num("valorVenda"), num("frete"));
 }
 /* Máquina da Cor Inf. também mora em app_config, pelo mesmo motivo. */
 async function syncEquipamentoInfAposSalvar(id, novoValor){
@@ -6322,6 +6884,7 @@ const PEDIDO_COLUMNS = [
   {key:"cidade", label:"Cidade"},
   {key:"regional", label:"Regional"},
   {key:"valorVenda", label:"Valor Venda"},
+  {key:"frete", label:"Frete"},
   {key:"motorista", label:"Motorista"}, {key:"leadTime", label:"Lead Time"},
 ];
 /* Colunas exclusivas das telas de programação (não aparecem na tela/PDF/classificação de
@@ -6341,6 +6904,7 @@ const PEDIDO_SORT_ACCESSORS = {
   cidade: p=>{ const c=STATE.cidades.find(x=>x.id===p.cidadeId); return c?c.nome.toLowerCase():""; },
   regional: p=>regionalDoPedido(p).toLowerCase(),
   valorVenda: p=>{ const v=valorVendaDoPedido(p); return v===null ? -1 : v; },
+  frete: p=>{ const v=freteDoPedido(p); return v===null ? -1 : v; },
   motorista: p=>{ const m=STATE.motoristas.find(x=>x.id===p.motoristaId); return m?m.nome.toLowerCase():""; },
   leadTime: p=>{ const d=leadTimeDias(p); return d===null ? -1 : d; },
 };
@@ -6409,6 +6973,10 @@ function pedidoCellHtml(key, p, opts){
       const vv = valorVendaDoPedido(p);
       return '<td style="font-family:\'IBM Plex Mono\',monospace;white-space:nowrap">'+(vv===null ? '<span style="color:'+COLORS.textMuted+'">—</span>' : fmtBRL(vv))+'</td>';
     }
+    case "frete": {
+      const fr = freteDoPedido(p);
+      return '<td style="font-family:\'IBM Plex Mono\',monospace;white-space:nowrap">'+(fr===null ? '<span style="color:'+COLORS.textMuted+'">—</span>' : fmtBRL(fr))+'</td>';
+    }
     case "regional": {
       const r = regionalDoPedido(p);
       if(!r) return '<td><span style="color:'+COLORS.textMuted+'">—</span></td>';
@@ -6449,7 +7017,7 @@ function pedidoRowHtml(p, draggable, editableSituacao, showTimer, visibleCols, h
   const retiradaBtn = '<button class="icon-btn'+(pedidoEhRetirada(p)?' retirada-on':'')+'" title="'+(pedidoEhRetirada(p)?'Desmarcar retirada pelo cliente':'Marcar como retirada pelo cliente (sem motorista)')+'" onclick="toggleRetiradaPedido(\''+p.id+'\')">'+icon("package",13)+'</button>';
   return '<tr'+classAttr+styleAttr+' data-pedido-id="'+p.id+'"'+dragAttrs+'>'+
     cellsHtml+timerCell+
-    '<td class="no-print"><div style="display:flex;gap:6px">'+extraAction+retiradaBtn+'<button class="icon-btn" title="Editar" onclick="openPedidoModal(\'edit\',\''+p.id+'\')">'+icon("edit",13)+'</button>'+excluirBtn+'</div></td>'+
+    '<td class="no-print"><div style="display:flex;gap:6px">'+extraAction+recorteBtnHtml(p)+retiradaBtn+'<button class="icon-btn" title="Editar" onclick="openPedidoModal(\'edit\',\''+p.id+'\')">'+icon("edit",13)+'</button>'+excluirBtn+'</div></td>'+
   '</tr>';
 }
 function setPedidosSort(campo){
@@ -7360,6 +7928,11 @@ function colCfg(ctx){
       const iOp = ordem.indexOf("op");
       if(iOp>=0){ ordem.splice(iOp+1, 0, k); return; }
     }
+    /* "Frete" é nova: numa ordem já salva, entra logo após "Valor Venda". */
+    if(k==="frete"){
+      const iVV = ordem.indexOf("valorVenda");
+      if(iVV>=0){ ordem.splice(iVV+1, 0, k); return; }
+    }
     /* Colunas de cola novas numa ordem já salva: entram logo após "Metragem". */
     if(k==="colaPrevista" || k==="colaKg"){
       let iRef = k==="colaKg" ? ordem.indexOf("colaPrevista") : -1;
@@ -7421,6 +7994,7 @@ function colValorTexto(key, p){
     case "cidade": { const c = STATE.cidades.find(function(x){ return x.id===p.cidadeId; }); v = c ? c.nome : ""; break; }
     case "regional": v = regionalDoPedido(p); break;
     case "valorVenda": { const vv = valorVendaDoPedido(p); v = vv===null ? "" : fmtBRL(vv); break; }
+    case "frete": { const fr = freteDoPedido(p); v = fr===null ? "" : fmtBRL(fr); break; }
     case "motorista": { const m = STATE.motoristas.find(function(x){ return x.id===p.motoristaId; }); v = m ? m.nome : ""; break; }
     case "leadTime": { const d = leadTimeDias(p); v = d===null ? "" : leadTimeLabel(d); break; }
   }
@@ -7431,6 +8005,7 @@ function colValorOrdem(key, p){
   if(key==="dataProg") return p.dataProg || "";
   if(key==="metragem") return Number(p.metragem||0);
   if(key==="valorVenda"){ const vv = valorVendaDoPedido(p); return vv===null ? -1 : vv; }
+  if(key==="frete"){ const fr = freteDoPedido(p); return fr===null ? -1 : fr; }
   if(key==="colaKg"){ const kg = colaKgDoPedido(p); return kg===null ? -1 : kg; }
   if(key==="colaPrevista") return colaPrevistaDoPedido(p).valor;
   if(key==="leadTime"){ const d = leadTimeDias(p); return d===null ? -1 : d; }
@@ -8888,6 +9463,9 @@ function renderStageScreen(stage){
   const preProducaoQtdPeriodo = ativos.reduce((s2,p)=>s2+(isPedidoPreProducao(p)?Number(p.metragem||0):0),0);
   const visibleCols = colunasVisiveisOrdenadas(stage);
   const editableMotorista = stage==="entrega";
+  /* Pedidos dos dias visíveis, na ordem da tela — usados no botão "Pedidos p/ imprimir". */
+  window.__recorteListaStage = window.__recorteListaStage || {};
+  window.__recorteListaStage[stage] = buckets.filter(function(b, idx){ return s.diasVisiveis[idx]; }).reduce(function(acc, b){ return acc.concat(b.items); }, []);
 
   const diaCardsHtml = DIAS_UTEIS.map((label,idx)=>{
     if(!s.diasVisiveis[idx]) return "";
@@ -8956,6 +9534,7 @@ function renderStageScreen(stage){
       '<div class="no-print" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">'+
         '<button class="btn btn-ghost" onclick="openRelatorioColunasModal(\''+stage+'\')">'+icon("sliders",14)+' Colunas / Relatório</button>'+
         '<button class="btn btn-ghost" onclick="printStageConsumptionReport(\''+stage+'\')">'+icon("printer",14)+' Relatório de Consumo</button>'+
+        (stage==="perfilar" ? '<button class="btn" onclick="abrirImpressaoRecortesStage(\''+stage+'\')" title="Imprime só a parte de cima do PDF de cada pedido (cliente e itens), vários por folha">'+icon("fileText",14)+' Pedidos p/ imprimir</button>' : '')+
         '<button class="btn" onclick="window.print()">'+icon("printer",14)+' Gerar PDF</button>'+
         '<button class="icon-btn" onclick="shiftWeek(\''+stage+'\',-1)">'+icon("chevronLeft",15)+'</button>'+
         '<span style="font-family:\'IBM Plex Mono\',monospace;font-size:12.5px;color:'+COLORS.brand+';font-weight:700;white-space:nowrap">Semana '+weekNum+' · '+year+'</span>'+
@@ -15801,7 +16380,7 @@ function montarExcelBackup(){
       "OP": p.op||"", "Cliente": p.cliente||"", "Tipo": p.tipo||"", "Material": p.material||"",
       "Situação": bkNome(STATE.statusOptions, p.situacaoId),
       "Etapa": p.etapaAtual==="entregue" ? "Entregue" : ((STAGE_DEFS[p.etapaAtual]||{}).short||p.etapaAtual||""),
-      "Data Venda": bkData(dataVendaDoPedido(p)), "Valor Venda (R$)": valorVendaDoPedido(p)===null ? "" : bkNum(valorVendaDoPedido(p)), "Data Prog.": bkData(p.dataProg),
+      "Data Venda": bkData(dataVendaDoPedido(p)), "Valor Venda (R$)": valorVendaDoPedido(p)===null ? "" : bkNum(valorVendaDoPedido(p)), "Frete (R$)": freteDoPedido(p)===null ? "" : bkNum(freteDoPedido(p)), "Data Prog.": bkData(p.dataProg),
       "Data Entrega": bkData(p.dataEntrega), "Entregue em": bkData(p.dataEntregue),
       "Cor Sup.": bkNome(mat, p.corSupId), "Cor Inf.": bkNome(mat, p.corInfId), "EPS": bkNome(mat, p.epsId),
       "Cumeeira": p.cumeeira||"", "Metragem (m)": bkNum(p.metragem),
@@ -16501,7 +17080,7 @@ const AUD_TABELA_LABELS = {pedidos:"Pedidos", materiais:"Matéria-Prima", notas:
   transferencias:"Transferências", movimentacoes_estoque:"Movimentações de estoque", materiais_avulsos:"Separação avulsa",
   fator_conversao_historico:"Fator de conversão", cidades:"Cidades", equipamentos:"Equipamentos", motoristas:"Motoristas",
   status_options:"Situações", app_config:"Configuração", recados:"Recados"};
-const AUD_CONFIG_LABELS = {pedidos_retirada:"Cliente retira", pedidos_op_impressa:"OP impressa", pedidos_data_venda:"Data da venda", pedidos_valor_venda:"Valor da venda",
+const AUD_CONFIG_LABELS = {pedidos_retirada:"Cliente retira", pedidos_op_impressa:"OP impressa", pedidos_data_venda:"Data da venda", pedidos_valor_venda:"Valor da venda", pedidos_frete:"Frete", pedidos_recorte:"PDF do pedido (recorte)",
   pedidos_datas_conclusao:"Datas de conclusão das etapas", pedidos_equipamento_inf:"Máquina da Cor Inf.", pedidos_producao_inf:"Cronômetro Cor Inf.",
   pedidos_observacoes:"Observações do pedido", pedidos_regional:"Regional", pedidos_cancelados:"Pedidos cancelados", pedidos_cola:"Cola por pedido",
   materiais_inativos:"Matérias-primas inativas", materiais_ocultos:"Matérias-primas ocultas da tabela", pendencias_entrega:"Pendências de entrega", motivos_perda:"Motivos de perda",

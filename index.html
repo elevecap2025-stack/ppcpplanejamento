@@ -6876,7 +6876,7 @@ function desenharTabelaOrganizadaOp(colsBase, itens, Wmin, E){
     med.font = fonte("normal", 8.5);
     const resto = ex.resto ? quebrarTextoCanvas(med, ex.resto, colDesc.w - 2*pad) : [];
     let h = pad + nome.length*lhNome;
-    if(ex.medidas.length) h += pt(4) + ex.medidas.length*lhMed + lhResto + pt(2);
+    if(ex.medidas.length) h += pt(4) + pt(11) + ex.medidas.length*lhMed + lhResto + pt(2);
     if(resto.length) h += pt(3) + resto.length*lhResto;
     if(it.codigo && !temColCod) h += pt(8) + lhNome;
     h += pad;
@@ -6928,12 +6928,20 @@ function desenharTabelaOrganizadaOp(colsBase, itens, Wmin, E){
       const wu = Math.max.apply(null, ms.map(function(m){ return c.measureText(" "+m.u+" X ").width; }));
       const wc = Math.max.apply(null, ms.map(function(m){ return c.measureText(m.c).width; }));
       const wun = Math.max.apply(null, ms.map(function(m){ return c.measureText(" "+m.un).width; }));
-      /* Quadradinho para marcar (✓) cada medida cortada. */
-      const chk = pt(8.5), chkGap = pt(5), mx = dx + chk + chkGap;
+      /* Dois quadradinhos por medida para marcar (✓): P = perfilar, C = colagem.
+         As letras ficam só uma vez, em cima de cada coluna de quadrados. */
+      const chk = pt(8.5), chkEsp = pt(3.5), chkGap = pt(6);
+      const xP = dx, xC = dx + chk + chkEsp, mx = xC + chk + chkGap;
+      c.font = fonte("bold", 8); c.textAlign = "center"; c.fillStyle = "#000";
+      c.fillText("P", xP + chk/2, yy + pt(5));
+      c.fillText("C", xC + chk/2, yy + pt(5));
+      yy += pt(11);
+      c.font = fonte("normal", 9.5);
       ms.forEach(function(m){
         const cy = yy + lhMed/2;
         c.lineWidth = Math.max(2, pt(0.9)); c.strokeStyle = "#000";
-        c.strokeRect(Math.round(dx) + 0.5, Math.round(cy - chk/2) + 0.5, chk, chk);
+        c.strokeRect(Math.round(xP) + 0.5, Math.round(cy - chk/2) + 0.5, chk, chk);
+        c.strokeRect(Math.round(xC) + 0.5, Math.round(cy - chk/2) + 0.5, chk, chk);
         c.textAlign = "right"; c.fillText(m.q, mx + wq, cy);
         c.textAlign = "left";  c.fillText(" "+m.u+" X ", mx + wq, cy);
         c.textAlign = "right"; c.fillText(m.c, mx + wq + wu + wc, cy);

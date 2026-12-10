@@ -6750,7 +6750,7 @@ async function gerarOpSimplificada(doc, grupo, dados){
   });
   let img = out.toDataURL("image/jpeg", 0.88);
   if(img.length > 900000) img = out.toDataURL("image/jpeg", 0.7);
-  return {img:img, w:out.width, h:out.height, medidas:medidas, simplificada:true};
+  return {img:img, w:out.width, h:out.height, medidas:medidas, formato:"simplificada"};
 }
 /* ============================== OP COM MEDIDAS ORGANIZADAS ==============================
    A tabela de itens é desenhada pelo sistema (a foto do produto continua vindo do PDF):
@@ -6928,13 +6928,17 @@ function desenharTabelaOrganizadaOp(colsBase, itens, Wmin, E){
       const wu = Math.max.apply(null, ms.map(function(m){ return c.measureText(" "+m.u+" X ").width; }));
       const wc = Math.max.apply(null, ms.map(function(m){ return c.measureText(m.c).width; }));
       const wun = Math.max.apply(null, ms.map(function(m){ return c.measureText(" "+m.un).width; }));
+      /* Quadradinho para marcar (✓) cada medida cortada. */
+      const chk = pt(8.5), chkGap = pt(5), mx = dx + chk + chkGap;
       ms.forEach(function(m){
         const cy = yy + lhMed/2;
-        c.textAlign = "right"; c.fillText(m.q, dx + wq, cy);
-        c.textAlign = "left";  c.fillText(" "+m.u+" X ", dx + wq, cy);
-        c.textAlign = "right"; c.fillText(m.c, dx + wq + wu + wc, cy);
-        c.textAlign = "left";  c.fillText(" "+m.un, dx + wq + wu + wc, cy);
-        medidasBoxes.push([[Math.round(dx - pt(2)), Math.round(yy + pt(1)), Math.round(wq + wu + wc + wun + pt(4)), Math.round(lhMed - pt(2))]]);
+        c.lineWidth = Math.max(2, pt(0.9)); c.strokeStyle = "#000";
+        c.strokeRect(Math.round(dx) + 0.5, Math.round(cy - chk/2) + 0.5, chk, chk);
+        c.textAlign = "right"; c.fillText(m.q, mx + wq, cy);
+        c.textAlign = "left";  c.fillText(" "+m.u+" X ", mx + wq, cy);
+        c.textAlign = "right"; c.fillText(m.c, mx + wq + wu + wc, cy);
+        c.textAlign = "left";  c.fillText(" "+m.un, mx + wq + wu + wc, cy);
+        medidasBoxes.push([[Math.round(mx - pt(2)), Math.round(yy + pt(1)), Math.round(wq + wu + wc + wun + pt(4)), Math.round(lhMed - pt(2))]]);
         yy += lhMed;
       });
       /* total das medidas, conferido com a Qtd. */
@@ -6985,10 +6989,12 @@ async function gerarOpOrganizada(doc, grupo, dados){
     ctx.fillStyle = "#fff"; ctx.fillRect(0,0,cv.width,cv.height);
     await pg.render({canvasContext:ctx, viewport:vp}).promise;
     const det = detectarTabelaItensOp(cv, vp, toks);
-    if(!det) return null;
+    /* Página que não deu para reconhecer (ex.: continuação): segue sem as fotos dela. */
+    if(!det){ console.warn("[OP] tabela não reconhecida na página "+toks.__pg); continue; }
     if(!colsBase){
-      colsBase = det.manter.map(function(k){ return {tipo:tipoColunaOp(k.rotulo), rotulo:k.rotulo, w:k.bordaFim.x0 - k.bordaIni.x1 - 1}; });
-      if(colsBase.some(function(k){ return !k.tipo; })) return null;
+      colsBase = det.manter.map(function(k){ return {tipo:tipoColunaOp(k.rotulo), rotulo:k.rotulo, w:k.bordaFim.x0 - k.bordaIni.x1 - 1}; })
+        .filter(function(k){ return k.tipo; });
+      if(!colsBase.some(function(k){ return k.tipo==="desc"; })){ console.warn("[OP] coluna de descrição não encontrada"); return null; }
     }
     /* foto de cada item (linha da tabela na mesma ordem dos itens da página) */
     const colImg = det.manter.find(function(k){ return tipoColunaOp(k.rotulo)==="img"; });
@@ -7000,7 +7006,11 @@ async function gerarOpOrganizada(doc, grupo, dados){
       });
     }
   }
-  if(!colsBase) return null;
+  if(!colsBase){
+    /* Não achou as linhas da tabela no desenho, mas os itens foram lidos: monta a tabela padrão (sem foto). */
+    console.warn("[OP] tabela de itens não reconhecida no desenho — montando sem a foto do produto");
+    colsBase = [{tipo:"desc", rotulo:"Código e descrição do produto/serviço", w:0}, {tipo:"un", rotulo:"Un.", w:0}, {tipo:"qtd", rotulo:"Qtd.", w:0}];
+  }
   const tab = desenharTabelaOrganizadaOp(colsBase, dados.itens, larguraMinCabecalhoOp(dados, E).min, E);
   if(!tab) return null;
   const W = tab.cv.width;
@@ -7014,7 +7024,7 @@ async function gerarOpOrganizada(doc, grupo, dados){
   const medidas = tab.medidas.map(function(cx){ return cx.map(function(b){ return [b[0]+pad, b[1]+yT, b[2], b[3]]; }); });
   let img = out.toDataURL("image/jpeg", 0.88);
   if(img.length > 900000) img = out.toDataURL("image/jpeg", 0.7);
-  return {img:img, w:out.width, h:out.height, medidas:medidas, organizada:true};
+  return {img:img, w:out.width, h:out.height, medidas:medidas, formato:"organizada"};
 }
 async function gerarRecortePdf(doc, grupo, dados){
   try{ const r = await gerarOpOrganizada(doc, grupo, dados); if(r) return r; }
@@ -7087,7 +7097,7 @@ async function carregarRecorte(id){
 }
 async function salvarRecortePedido(id, rec, op, arquivo){
   if(!id || !rec || !rec.img) return false;
-  const reg = {img:rec.img, w:rec.w, h:rec.h, medidas:rec.medidas||null, op:op||"", arquivo:arquivo||"", em:todayStr()};
+  const reg = {img:rec.img, w:rec.w, h:rec.h, medidas:rec.medidas||null, formato:rec.formato||"completa", op:op||"", arquivo:arquivo||"", em:todayStr()};
   const ok = await configSet("pedido_recorte_"+id, reg);
   if(!ok) return false;
   const idx = Object.assign({}, (await configGet("pedidos_recorte")) || {});
@@ -7137,7 +7147,9 @@ async function abrirRecortePedido(id){
   box.outerHTML =
     '<div style="border:1px solid var(--steel-border);border-radius:8px;overflow:auto;max-height:62vh;background:#fff"><img id="recorte-img" src="'+vis.img+'" alt="Recorte do pedido" style="display:block;width:100%;height:auto"/></div>'+
     '<div style="font-size:11.5px;color:'+COLORS.textMuted+';margin-top:6px">'+(info.arquivo?escapeHtml(info.arquivo)+' · ':'')+'anexado em '+fmtDateBR(info.em||"")+
-      (rec.medidas ? '' : ' · <span style="color:#C98A00">anexado antes do destaque por medida — use “Substituir PDF” para poder escolher colorido ou negrito</span>')+'</div>'+
+      (rec.formato==="organizada" ? '' : ' · <span style="color:#C98A00">⚠ '+(rec.formato==="simplificada" || rec.formato==="completa"
+        ? 'não foi possível organizar as medidas deste PDF (gerada no formato recortado)'
+        : 'OP gerada numa versão anterior')+' — clique em “Substituir PDF” para gerar no formato atual (medidas em lista, da maior para a menor)</span>')+'</div>'+
     '<div class="modal-actions" style="justify-content:space-between;flex-wrap:wrap;gap:10px">'+
       '<div style="display:flex;gap:8px;flex-wrap:wrap">'+
         '<button type="button" class="btn btn-ghost" onclick="anexarPdfAoPedido(\''+id+'\')">'+icon("upload",14)+' Substituir PDF</button>'+

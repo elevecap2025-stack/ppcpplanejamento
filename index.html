@@ -5746,7 +5746,8 @@ const IMP_VOCAB_BASE = ("TELHA TELHAS TRAPEZOIDAL ONDULADA COLONIAL SANDUICHE SE
   "PARAFUSO PARAFUSOS ARRUELA VEDACAO MM MT MTS UN UND PC PCS KG CM M M2 BRANCO BRANCA PRETO PRETA CINZA AZUL VERMELHO "+
   "VERMELHA VERDE BEGE MARROM TERRACOTA CERAMICA GALVALUME ZINCADO ZINCADA SUP INF SUPERIOR INFERIOR FILME METALICO "+
   "ALUMINIO ALUMINIZADO PERFIL PERFIS TERMOACUSTICA TERMICA ACUSTICA DE DA DO E X COR CORES LISO LISA ONDA ESPESSURA "+
-  "ARGILA IMBUIA CEREJEIRA CARVALHO NOGUEIRA IPE MOGNO PINUS FREIJO MADEIRA RAL ESCURO ESCURA CLARO CLARA GRAFITE CHUMBO").split(" ");
+  "ARGILA IMBUIA CEREJEIRA CARVALHO NOGUEIRA IPE MOGNO PINUS FREIJO MADEIRA RAL ESCURO ESCURA CLARO CLARA GRAFITE CHUMBO "+
+  "NATURAL ALUZINC TAPUME METALICO LINHA METROS FACE FACES TRAPEZIO CALHETAO SIMPLES DUPLA").split(" ");
 function impVocab(){
   const set = new Set(IMP_VOCAB_BASE);
   try{
@@ -5770,7 +5771,7 @@ function impPalavraConhecida(w, vocab){
   return false;
 }
 /* Decide se a quebra entre a linha anterior e a seguinte foi num espaço ou no meio de uma palavra. */
-function impJuntarQuebra(ant, prox, vocab, larguraMax){
+function impJuntarQuebra(ant, prox, vocab, larguraMax, quebraTudo){
   const L = (ant.str.match(/(\S+)$/)||["",""])[1], R = (prox.str.match(/^(\S+)/)||["",""])[1];
   if(!L || !R) return ant.str+" "+prox.str;
   /* Número quebrado na vírgula/ponto decimal ("5," + "36 MT") volta a ficar junto. */
@@ -5784,6 +5785,10 @@ function impJuntarQuebra(ant, prox, vocab, larguraMax){
   if(/^\d+([.,]\d+)?$/.test(nL) && /^(MM|CM|M|MT|MTS|M2|KG|UN|UND|PC|PCS)$/.test(nR)) return ant.str+" "+prox.str;
   if(impPalavraConhecida(J, vocab)) return ant.str+prox.str;
   const kL = impPalavraConhecida(L, vocab), kR = impPalavraConhecida(R, vocab);
+  if(kL && kR) return ant.str+" "+prox.str;
+  /* Bloco em que todas as linhas enchem a coluna: o Bling quebrou no meio da palavra
+     ("NATU" + "RAL" → "NATURAL"). Na dúvida, junta. */
+  if(quebraTudo) return ant.str+prox.str;
   if(kL || kR) return ant.str+" "+prox.str;
   if(nL.length<=2 || nR.length<=2) return ant.str+prox.str;
   return ant.str+" "+prox.str;
@@ -5791,9 +5796,14 @@ function impJuntarQuebra(ant, prox, vocab, larguraMax){
 function impJuntarLinhas(linhas, vocab){
   if(!linhas.length) return "";
   const larguraMax = linhas.length>1 ? Math.max.apply(null, linhas.map(function(l){ return l.w; })) : 0;
+  /* Todas as linhas (menos a última) ocupam a largura toda → texto quebrado por caractere. */
+  const quebraTudo = linhas.length>2 && linhas.slice(0,-1).every(function(l){
+    const mc = l.str.length ? l.w/l.str.length : 0;
+    return mc && l.w >= larguraMax - 1.6*mc;
+  });
   let acc = {str:linhas[0].str, w:linhas[0].w};
   for(let i=1;i<linhas.length;i++){
-    const txt = impJuntarQuebra({str:linhas[i-1].str, w:linhas[i-1].w}, linhas[i], vocab, larguraMax);
+    const txt = impJuntarQuebra({str:linhas[i-1].str, w:linhas[i-1].w}, linhas[i], vocab, larguraMax, quebraTudo);
     /* txt = linha anterior + (espaço?) + linha atual; troca só o final do acumulado */
     acc.str = acc.str.slice(0, acc.str.length - linhas[i-1].str.length) + txt;
   }
@@ -6834,6 +6844,31 @@ function tipoColunaOp(rotulo){
   if(/QTD|QUANTIDADE/.test(n)) return "qtd";
   return "";
 }
+/* Nome do produto com o EPS em evidência ("EPS 30 MM", "EPS 50MM"…): negrito e um pouco maior.
+   Devolve as linhas já quebradas, cada uma com as palavras e o estilo de cada palavra. */
+/* Só EPS de 50 mm fica em evidência na OP (negrito e maior): "EPS 50MM", "EPS 50 MM", "EPS50". */
+const RE_EPS_NOME = /EPS\s*50(?![\d.,])(?:\s*MM?(?![A-Z]))?/gi;
+function quebrarNomeRicoOp(c, texto, maxW, fonteN, fonteB){
+  texto = String(texto||"");
+  const marcas = [];
+  let m; RE_EPS_NOME.lastIndex = 0;
+  while((m = RE_EPS_NOME.exec(texto))) marcas.push([m.index, m.index + m[0].length]);
+  const palavras = []; const re = /\S+/g; let w;
+  while((w = re.exec(texto))){
+    const ini = w.index, fim = ini + w[0].length;
+    palavras.push({t:w[0], b: marcas.some(function(k){ return ini < k[1] && fim > k[0]; })});
+  }
+  const larg = function(p){ c.font = p.b ? fonteB : fonteN; return c.measureText(p.t).width; };
+  c.font = fonteN; const esp = c.measureText(" ").width;
+  const linhas = []; let atual = [], wAtual = 0;
+  palavras.forEach(function(p){
+    const lp = larg(p);
+    if(atual.length && wAtual + esp + lp > maxW){ linhas.push(atual); atual = []; wAtual = 0; }
+    wAtual += (atual.length ? esp : 0) + lp; atual.push(p);
+  });
+  if(atual.length) linhas.push(atual);
+  return {linhas:linhas, temDestaque: palavras.some(function(p){ return p.b; }), esp:esp};
+}
 function desenharTabelaOrganizadaOp(colsBase, itens, Wmin, E){
   const pt = function(v){ return Math.round(v*E); };
   const fonte = function(peso, tam){ return peso+" "+pt(tam)+"px Arial, Helvetica, sans-serif"; };
@@ -6872,10 +6907,11 @@ function desenharTabelaOrganizadaOp(colsBase, itens, Wmin, E){
   const blocos = itens.map(function(it){
     const ex = extrairMedidasItem(it);
     med.font = fonte("normal", 10);
-    const nome = quebrarTextoCanvas(med, it.descricao||"", colDesc.w - 2*pad);
+    const nome = quebrarNomeRicoOp(med, it.descricao||"", colDesc.w - 2*pad, fonte("normal", 10), fonte("bold", 11.5));
+    const lhN = nome.temDestaque ? pt(11.5*1.28) : lhNome;
     med.font = fonte("normal", 8.5);
     const resto = ex.resto ? quebrarTextoCanvas(med, ex.resto, colDesc.w - 2*pad) : [];
-    let h = pad + nome.length*lhNome;
+    let h = pad + nome.linhas.length*lhN;
     if(ex.medidas.length) h += pt(4) + pt(11) + ex.medidas.length*lhMed + lhResto + pt(2);
     if(resto.length) h += pt(3) + resto.length*lhResto;
     if(it.codigo && !temColCod) h += pt(8) + lhNome;
@@ -6886,7 +6922,7 @@ function desenharTabelaOrganizadaOp(colsBase, itens, Wmin, E){
       const s = Math.min(1, (colImg.w - 2*pad) / it.__imgOp.width);
       imgH = it.__imgOp.height * s + 2*pad;
     }
-    return {it:it, ex:ex, nome:nome, resto:resto, h:Math.max(h, imgH, pt(22))};
+    return {it:it, ex:ex, nome:nome, lhN:lhN, resto:resto, h:Math.max(h, imgH, pt(22))};
   });
   const H = lw + cabH + lw + blocos.reduce(function(s,b){ return s + b.h + lw; }, 0);
   const cv = document.createElement("canvas"); cv.width = W; cv.height = H;
@@ -6919,7 +6955,17 @@ function desenharTabelaOrganizadaOp(colsBase, itens, Wmin, E){
     const dx = colDesc.x + pad;
     let yy = top + pad;
     c.fillStyle = "#000"; c.textAlign = "left"; c.font = fonte("normal", 10);
-    b.nome.forEach(function(l){ c.fillText(l, dx, yy + lhNome/2); yy += lhNome; });
+    b.nome.linhas.forEach(function(l){
+      let xx = dx;
+      l.forEach(function(p, i){
+        if(i>0) xx += b.nome.esp;
+        c.font = p.b ? fonte("bold", 11.5) : fonte("normal", 10);
+        c.fillText(p.t, xx, yy + b.lhN/2);
+        xx += c.measureText(p.t).width;
+      });
+      yy += b.lhN;
+    });
+    c.font = fonte("normal", 10);
     if(b.ex.medidas.length){
       yy += pt(4);
       c.font = fonte("normal", 9.5);

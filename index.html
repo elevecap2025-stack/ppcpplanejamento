@@ -6547,7 +6547,218 @@ function aplicarEstiloRecorte(chave, rec, estilo){
     im.src = rec.img;
   });
 }
+/* ============================== OP SIMPLIFICADA ==============================
+   Monta a OP só com o que a produção precisa:
+     • topo: "Pedido N", quadro com o NOME do cliente (sem endereço/CNPJ/IE/fone) e o quadro
+       Número do pedido / Data / Data prevista;
+     • sem Vendedor/Loja;
+     • tabela de itens só com as colunas Imagem, Código e descrição, Un. e Qtd. (sem Localização,
+       Valor unitário, Total e sem o quadro de totais).
+   As colunas são recortadas da própria página do PDF (a imagem e o texto saem idênticos ao Bling),
+   localizando as linhas da tabela pelos pixels. Se algo não for reconhecido, volta ao recorte
+   completo (gerarRecortePdfCompleto). */
+function detectarTabelaItensOp(cv, vp, toks){
+  const un = toks.find(function(t){ return impNorm(t.str)==="UN."; }) || toks.find(function(t){ return impNorm(t.str)==="UN"; });
+  if(!un) return null;
+  const qtd = toks.find(function(t){ return /^QTD\.?$|^QUANTIDADE$/.test(impNorm(t.str)) && Math.abs(t.y-un.y) <= 6; });
+  if(!qtd) return null;
+  const cab = toks.filter(function(t){ return Math.abs(t.y-un.y) <= 14 && /^(IMAGEM|CODIGO|PRODUTO|UN\.?$|LOCALIZACAO|QTD\.?$|VALOR|UNITARIO|TOTAL|DESCRICAO)/.test(impNorm(t.str)); });
+  const W = cv.width, H = cv.height;
+  const d = cv.getContext("2d").getImageData(0,0,W,H).data;
+  const escuro = function(x,y){ const i = (y*W+x)*4; return d[i]+d[i+1]+d[i+2] < 450; };
+  const fracLinha = function(y){ let n=0, tot=0; for(let x=0;x<W;x+=2){ tot++; if(escuro(x,y)) n++; } return n/tot; };
+  const cy = function(yPdf){ return Math.round(vp.convertToViewportPoint(0, yPdf)[1]); };
+  const hTop = cy(Math.max.apply(null, cab.map(function(t){ return t.y + (t.h||8); })));
+  const hBot = cy(Math.min.apply(null, cab.map(function(t){ return t.y; })));
+  /* borda de cima da tabela */
+  let yTop = -1;
+  for(let y=hTop-1; y>=Math.max(0,hTop-60); y--){ if(fracLinha(y) > 0.5){ yTop = y; break; } }
+  if(yTop<0) return null;
+  while(yTop>0 && fracLinha(yTop-1) > 0.5) yTop--;
+  /* linha que separa o cabeçalho dos itens */
+  let ySep = -1;
+  for(let y=hBot+2; y<Math.min(H, hBot+60); y++){ if(fracLinha(y) > 0.5){ ySep = y; break; } }
+  if(ySep<0) return null;
+  /* borda de baixo: a última linha de largura total acima do quadro de totais */
+  const fim = toks.filter(function(t){ return t.y < un.y - 4 && /^(N[°º] DE ITENS|TOTAL DE PRODUTOS|TOTAL DO PEDIDO|FRETE|PARCELAS|OBSERVACOES)$/.test(impNorm(t.str)); })
+    .sort(function(a,b){ return b.y-a.y; })[0];
+  const yLim = fim ? cy(fim.y + (fim.h||8)) : H-1;
+  let yBot = -1;
+  for(let y=Math.min(H-1,yLim); y>ySep+4; y--){ if(fracLinha(y) > 0.5){ yBot = y; break; } }
+  if(yBot<0) return null;
+  /* bordas verticais, medidas dentro da faixa do cabeçalho */
+  const y0 = yTop + 3, y1 = ySep - 3;
+  if(y1 - y0 < 6) return null;
+  const bordas = []; let ini = -1;
+  for(let x=0;x<W;x++){
+    let n=0, tot=0;
+    for(let y=y0;y<=y1;y++){ tot++; if(escuro(x,y)) n++; }
+    const e = n/tot > 0.9;
+    if(e && ini<0) ini = x;
+    if(!e && ini>=0){ bordas.push({x0:ini, x1:x-1}); ini = -1; }
+  }
+  if(ini>=0) bordas.push({x0:ini, x1:W-1});
+  if(bordas.length < 3) return null;
+  const cols = [];
+  for(let i=0;i<bordas.length-1;i++){
+    const a = bordas[i], b = bordas[i+1];
+    const rot = cab.filter(function(t){ const cx = vp.convertToViewportPoint(t.x + (t.w||0)/2, t.y)[0]; return cx > a.x1 && cx < b.x0; })
+      .sort(function(p,q){ return (q.y-p.y) || (p.x-q.x); }).map(function(t){ return t.str; }).join(" ");
+    cols.push({x0:a.x0, x1:b.x0, bordaIni:a, bordaFim:b, rotulo:rot});
+  }
+  const manter = cols.filter(function(c){
+    const n = impNorm(c.rotulo);
+    return n && /IMAGEM|CODIGO|DESCRICAO|PRODUTO|^UN\b|^UN\.|QTD|QUANTIDADE/.test(n) && !/LOCALIZACAO|VALOR|TOTAL/.test(n);
+  });
+  if(!manter.some(function(c){ return /DESCRICAO|PRODUTO/.test(impNorm(c.rotulo)); })) return null;
+  if(!manter.some(function(c){ return /QTD|QUANTIDADE/.test(impNorm(c.rotulo)); })) return null;
+  return {yTop:yTop, yBot:yBot, manter:manter, borda: Math.max(1, bordas[0].x1 - bordas[0].x0 + 1)};
+}
+function montarTabelaColunasOp(cv, det, caixas){
+  /* Copia só o miolo de cada coluna (sem as bordas verticais do Bling, que às vezes são duas linhas
+     encostadas) e desenha uma linha vertical única em cada junção — fica uniforme mesmo quando
+     uma coluna do meio (Localização) é removida. */
+  const m = det.manter, lv = 1;
+  const h = det.yBot - det.yTop + 1;
+  m.forEach(function(c){ c.ini = c.bordaIni.x1 + 1; c.fim = c.bordaFim.x0; });
+  const larg = m.reduce(function(s,c){ return s + Math.max(0, c.fim - c.ini); }, 0) + lv*(m.length+1);
+  const out = document.createElement("canvas"); out.width = larg; out.height = h;
+  const o = out.getContext("2d"); o.fillStyle = "#fff"; o.fillRect(0,0,larg,h);
+  let dx = 0;
+  o.fillStyle = "#000";
+  m.forEach(function(c){
+    o.fillRect(dx, 0, lv, h); dx += lv;
+    const w = Math.max(0, c.fim - c.ini);
+    o.drawImage(cv, c.ini, det.yTop, w, h, dx, 0, w, h);
+    c.dest = dx; dx += w;
+  });
+  o.fillRect(dx, 0, lv, h);
+  const medidas = [];
+  (caixas||[]).forEach(function(cx){
+    const novo = [];
+    cx.forEach(function(c){
+      const col = m.find(function(k){ return c[0] >= k.x0 && c[0] < k.x1; });
+      if(!col || c[1] < det.yTop || c[1] > det.yBot) return;
+      novo.push([c[0] - col.ini + col.dest, c[1] - det.yTop, c[2], c[3]]);
+    });
+    if(novo.length) medidas.push(novo);
+  });
+  return {cv:out, medidas:medidas};
+}
+/* Largura mínima do topo (nome + quadro de datas) para o texto não se sobrepor. */
+function larguraMinCabecalhoOp(dados, E){
+  const c = document.createElement("canvas").getContext("2d");
+  const pt = function(v){ return Math.round(v*E); };
+  const rot = ["Data","Data prevista"], val = ["00/00/0000","00/00/0000"];
+  c.font = "bold "+pt(9.5)+"px Arial, Helvetica, sans-serif";
+  const l = Math.max.apply(null, rot.map(function(t){ return c.measureText(t).width; }));
+  c.font = "normal "+pt(9.5)+"px Arial, Helvetica, sans-serif";
+  const v = Math.max.apply(null, val.map(function(t){ return c.measureText(t).width; }));
+  return {col1: Math.ceil(l + pt(10)), col2: Math.ceil(v + pt(10)), min: Math.ceil(l + v + pt(20)) + pt(10) + pt(150)};
+}
+function desenharCabecalhoOp(dados, W, E, lw){
+  const pt = function(v){ return Math.round(v*E); };
+  const fonte = function(peso, tam){ return peso+" "+pt(tam)+"px Arial, Helvetica, sans-serif"; };
+  /* O número do pedido já está no título "Pedido N" — o quadro fica só com as datas. */
+  const linhasDir = [["Data", dados.dataVenda ? fmtDateBR(dados.dataVenda) : "—"]];
+  if(dados.dataPrevista) linhasDir.push(["Data prevista", fmtDateBR(dados.dataPrevista)]);
+  const rowH = pt(17), boxH = rowH*linhasDir.length;
+  const tituloH = pt(26), rotH = pt(12), gap = pt(10);
+  const H = tituloH + rotH + boxH + gap + rotH;
+  const cv = document.createElement("canvas"); cv.width = W; cv.height = H;
+  const c = cv.getContext("2d");
+  c.fillStyle = "#fff"; c.fillRect(0,0,W,H);
+  c.fillStyle = "#000"; c.strokeStyle = "#000"; c.lineWidth = lw; c.textBaseline = "middle";
+  /* título */
+  c.font = fonte("bold", 14); c.textAlign = "center";
+  c.fillText("Pedido "+(dados.numero||""), W/2, tituloH/2);
+  /* quadro da direita: número / datas */
+  const med = larguraMinCabecalhoOp(dados, E);
+  const dirW = Math.max(med.col1 + med.col2, Math.min(Math.round(W*0.46), pt(240)));
+  const dirX = W - dirW - Math.ceil(lw/2), boxY = tituloH + rotH;
+  const col1 = Math.max(med.col1, Math.round(dirW*0.55));
+  c.textAlign = "left";
+  linhasDir.forEach(function(l, i){
+    const y = boxY + i*rowH;
+    c.strokeRect(dirX + 0.5, y + 0.5, dirW, rowH);
+    c.beginPath(); c.moveTo(dirX + col1 + 0.5, y); c.lineTo(dirX + col1 + 0.5, y + rowH); c.stroke();
+    c.font = fonte("bold", 9.5); c.fillText(l[0], dirX + pt(5), y + rowH/2);
+    c.font = fonte("normal", 9.5); c.fillText(l[1], dirX + col1 + pt(5), y + rowH/2);
+  });
+  /* quadro da esquerda: só o nome do cliente */
+  const esqX = Math.ceil(lw/2), esqW = dirX - pt(10) - esqX;
+  c.font = fonte("bold", 8); c.fillText("Cliente", esqX, tituloH + rotH/2);
+  c.strokeRect(esqX + 0.5, boxY + 0.5, esqW, boxH);
+  const nome = String(dados.cliente && dados.cliente.nome || "—");
+  let tam = 11, linhas = [nome];
+  for(; tam>=7.5; tam-=0.5){
+    c.font = fonte("bold", tam);
+    linhas = []; let atual = "";
+    nome.split(/\s+/).forEach(function(w){
+      const t = atual ? atual+" "+w : w;
+      if(c.measureText(t).width > esqW - pt(10) && atual){ linhas.push(atual); atual = w; } else atual = t;
+    });
+    if(atual) linhas.push(atual);
+    if(linhas.length*pt(tam*1.25) <= boxH - pt(4)) break;
+  }
+  const lh = pt(tam*1.25), y0 = boxY + boxH/2 - (linhas.length-1)*lh/2;
+  linhas.forEach(function(l, i){ c.fillText(l, esqX + pt(6), y0 + i*lh); });
+  /* rótulo da tabela */
+  c.font = fonte("bold", 8);
+  c.fillText("Itens do pedido de venda", esqX, boxY + boxH + gap + rotH/2);
+  return cv;
+}
+async function gerarOpSimplificada(doc, grupo, dados){
+  if(!dados) return null;
+  const E = RECORTE_ESCALA;
+  const tabelas = []; let lw = 2;
+  for(const toks of grupo){
+    if(!toks.__pg) continue;
+    if(!toks.some(function(t){ return /^UN\.?$/.test(impNorm(t.str)); })) continue;
+    const pg = await doc.getPage(toks.__pg);
+    const vp = pg.getViewport({scale:E});
+    const cv = document.createElement("canvas");
+    cv.width = Math.ceil(vp.width); cv.height = Math.ceil(vp.height);
+    const ctx = cv.getContext("2d");
+    ctx.fillStyle = "#fff"; ctx.fillRect(0,0,cv.width,cv.height);
+    await pg.render({canvasContext:ctx, viewport:vp}).promise;
+    const det = detectarTabelaItensOp(cv, vp, toks);
+    if(!det) return null;
+    lw = det.borda;
+    let caixas = [];
+    try{
+      const itensPg = (dados.itens || []).filter(function(it){ return it.__linhas && it.__linhas.pg===toks.__pg; });
+      if(itensPg.length) caixas = calcularCaixasMedidas(vp, itensPg);
+    }catch(e){}
+    tabelas.push(montarTabelaColunasOp(cv, det, caixas));
+  }
+  if(!tabelas.length) return null;
+  const W = Math.max(larguraMinCabecalhoOp(dados, E).min, Math.max.apply(null, tabelas.map(function(t){ return t.cv.width; })));
+  const cab = desenharCabecalhoOp(dados, W, E, lw);
+  const pad = 12, gapT = Math.round(6*E);
+  const altura = pad + cab.height + tabelas.reduce(function(s,t){ return s + t.cv.height; }, 0) + gapT*(tabelas.length-1) + pad;
+  const out = document.createElement("canvas"); out.width = W + 2*pad; out.height = altura;
+  const o = out.getContext("2d"); o.fillStyle = "#fff"; o.fillRect(0,0,out.width,out.height);
+  o.drawImage(cab, pad, pad);
+  let y = pad + cab.height;
+  const medidas = [];
+  tabelas.forEach(function(t, i){
+    if(i>0) y += gapT;
+    o.drawImage(t.cv, pad, y);
+    t.medidas.forEach(function(cx){ medidas.push(cx.map(function(c){ return [Math.round(c[0]+pad), Math.round(c[1]+y), Math.round(c[2]), Math.round(c[3])]; })); });
+    y += t.cv.height;
+  });
+  let img = out.toDataURL("image/jpeg", 0.88);
+  if(img.length > 900000) img = out.toDataURL("image/jpeg", 0.7);
+  return {img:img, w:out.width, h:out.height, medidas:medidas, simplificada:true};
+}
 async function gerarRecortePdf(doc, grupo, dados){
+  try{ const r = await gerarOpSimplificada(doc, grupo, dados); if(r) return r; }
+  catch(e){ console.warn("[OP] versão simplificada não reconhecida — usando o recorte completo", e); }
+  return await gerarRecortePdfCompleto(doc, grupo, dados);
+}
+/* Recorte completo (título até antes de "Parcelas") — usado quando a OP simplificada não é reconhecida. */
+async function gerarRecortePdfCompleto(doc, grupo, dados){
   const partes = [];
   for(let i=0;i<grupo.length;i++){
     const toks = grupo[i];
